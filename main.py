@@ -1,15 +1,19 @@
+import ttkbootstrap as ttk
+from ttkbootstrap.constants import *
+from ttkbootstrap.toast import ToastNotification
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
+from tkinter import messagebox, filedialog, simpledialog
 import tkinter.scrolledtext as scrolledtext
 from data_manager import DataManager
 from PIL import Image, ImageTk
 import os
 import shutil
+import datetime
 
 class ScrollableFrame(ttk.Frame):
     def __init__(self, container, *args, **kwargs):
         super().__init__(container, *args, **kwargs)
-        self.canvas = tk.Canvas(self)
+        self.canvas = tk.Canvas(self, highlightthickness=0)
         scrollbar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
         self.scrollable_frame = ttk.Frame(self.canvas)
 
@@ -27,38 +31,48 @@ class ScrollableFrame(ttk.Frame):
         self.canvas.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
         
-        # Bind mouse wheel
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel)
-        self.canvas.bind_all("<Button-4>", self._on_mousewheel)
-        self.canvas.bind_all("<Button-5>", self._on_mousewheel)
+        # Inertia scrolling variables
+        self.velocity = 0.0
+        self.friction = 0.9
+        self.accumulator = 0.0
+        self.after_id = None
+        
+        # Bind mouse wheel - REMOVED local binding to use global handler
+        # self.bind_mouse_scroll()
 
-    def _on_mousewheel(self, event):
-        # Only scroll if the mouse is over the canvas? 
-        # For simplicity, let's just scroll. 
-        # But bind_all affects everything. We should check if mouse is over this widget.
-        # However, standard Tkinter scrolling is a bit tricky.
-        # Let's try a simpler approach: bind to the canvas only when entered.
-        pass
+    def on_mousewheel(self, event):
+        delta = 0
+        if event.num == 5:
+            delta = 1
+        elif event.num == 4:
+            delta = -1
+        elif event.delta:
+            delta = -event.delta / 120
+            
+        self.velocity += delta * 2.0
+        
+        if self.after_id is None:
+            self._inertia_loop()
 
-    def bind_mouse_scroll(self):
-        self.canvas.bind("<Enter>", self._bind_to_mousewheel)
-        self.canvas.bind("<Leave>", self._unbind_from_mousewheel)
+    def _inertia_loop(self):
+        if not self.winfo_exists():
+            return
 
-    def _bind_to_mousewheel(self, event):
-        self.canvas.bind_all("<MouseWheel>", self._on_mousewheel_action)
-        self.canvas.bind_all("<Button-4>", self._on_mousewheel_action)
-        self.canvas.bind_all("<Button-5>", self._on_mousewheel_action)
-
-    def _unbind_from_mousewheel(self, event):
-        self.canvas.unbind_all("<MouseWheel>")
-        self.canvas.unbind_all("<Button-4>")
-        self.canvas.unbind_all("<Button-5>")
-
-    def _on_mousewheel_action(self, event):
-        if event.num == 5 or event.delta < 0:
-            self.canvas.yview_scroll(1, "units")
-        elif event.num == 4 or event.delta > 0:
-            self.canvas.yview_scroll(-1, "units")
+        self.accumulator += self.velocity
+        scroll_amount = int(self.accumulator)
+        
+        if scroll_amount != 0:
+            self.canvas.yview_scroll(scroll_amount, "units")
+            self.accumulator -= scroll_amount
+            
+        self.velocity *= self.friction
+        
+        if abs(self.velocity) < 0.1:
+            self.velocity = 0
+            self.accumulator = 0
+            self.after_id = None
+        else:
+            self.after_id = self.after(10, self._inertia_loop)
 
 class PromptApp:
     def __init__(self, root):
@@ -72,159 +86,301 @@ class PromptApp:
         if geo:
             self.root.geometry(geo)
         else:
-            self.root.geometry("900x700")
+            self.root.geometry("1000x800")
             
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         self.prompt_vars = {} # map prompt_id to IntVar
         self.group_vars = {} # map group_name to IntVar (if we use checkboxes for groups)
         self.image_popup = None # For storing the popup window reference
+        self.editing_group = None # Current group being edited
+        self.loading_group_state = False
         
         self._setup_ui()
         self._load_data()
+        self._setup_global_scroll()
 
     def on_close(self):
         self.data_manager.save_window_geometry("main", self.root.geometry())
         self.root.destroy()
 
     def _setup_ui(self):
+        # Main container with padding
+        main_container = ttk.Frame(self.root, padding=10)
+        main_container.pack(fill=BOTH, expand=YES)
+
         # --- Top Section: Add Prompt ---
-        top_frame = ttk.LabelFrame(self.root, text="添加新提示词", padding=10)
-        top_frame.pack(fill="x", padx=10, pady=5)
+        top_frame = ttk.Labelframe(main_container, text="添加新提示词", padding=15, bootstyle="primary")
+        top_frame.pack(fill=X, pady=(0, 10))
 
-        ttk.Label(top_frame, text="英文提示词:").grid(row=0, column=0, padx=5, sticky="w")
-        self.entry_en = ttk.Entry(top_frame, width=30)
-        self.entry_en.grid(row=0, column=1, padx=5, sticky="w")
+        input_grid = ttk.Frame(top_frame)
+        input_grid.pack(fill=X)
 
-        ttk.Label(top_frame, text="中文翻译:").grid(row=0, column=2, padx=5, sticky="w")
-        self.entry_cn = ttk.Entry(top_frame, width=20)
-        self.entry_cn.grid(row=0, column=3, padx=5, sticky="w")
+        ttk.Label(input_grid, text="英文提示词:").pack(side=LEFT, padx=(0, 5))
+        self.entry_en = ttk.Entry(input_grid, width=30)
+        self.entry_en.pack(side=LEFT, padx=(0, 15), fill=X, expand=YES)
+
+        ttk.Label(input_grid, text="中文翻译:").pack(side=LEFT, padx=(0, 5))
+        self.entry_cn = ttk.Entry(input_grid, width=20)
+        self.entry_cn.pack(side=LEFT, padx=(0, 15), fill=X, expand=YES)
 
         # Prompt Type Radiobuttons
         self.add_type_var = tk.StringVar(value="positive")
-        ttk.Radiobutton(top_frame, text="正面", variable=self.add_type_var, value="positive").grid(row=0, column=4, padx=5)
-        ttk.Radiobutton(top_frame, text="负面", variable=self.add_type_var, value="negative").grid(row=0, column=5, padx=5)
+        ttk.Label(input_grid, text="类型:").pack(side=LEFT, padx=(0, 5))
+        ttk.Radiobutton(input_grid, text="正面", variable=self.add_type_var, value="positive", bootstyle="success-toolbutton").pack(side=LEFT, padx=2)
+        ttk.Radiobutton(input_grid, text="负面", variable=self.add_type_var, value="negative", bootstyle="danger-toolbutton").pack(side=LEFT, padx=(2, 15))
 
-        add_btn = ttk.Button(top_frame, text="添加", command=self.add_prompt)
-        add_btn.grid(row=0, column=6, padx=5)
+        add_btn = ttk.Button(input_grid, text="添加", command=self.add_prompt, bootstyle="success")
+        add_btn.pack(side=LEFT, padx=5)
 
-        batch_btn = ttk.Button(top_frame, text="批量添加", command=self.open_batch_add_window)
-        batch_btn.grid(row=0, column=7, padx=5)
+        batch_btn = ttk.Button(input_grid, text="批量添加", command=self.open_batch_add_window, bootstyle="info-outline")
+        batch_btn.pack(side=LEFT, padx=5)
 
         # --- Middle Section: Prompts and Groups ---
-        middle_frame = ttk.Frame(self.root)
-        middle_frame.pack(fill="both", expand=True, padx=10, pady=5)
+        middle_paned = ttk.Panedwindow(main_container, orient=HORIZONTAL)
+        middle_paned.pack(fill=BOTH, expand=YES, pady=10)
 
         # Left: Prompts List (Notebook)
-        left_frame = ttk.LabelFrame(middle_frame, text="提示词列表 (勾选以使用)", padding=5)
-        left_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
+        self.left_frame = ttk.Labelframe(middle_paned, text="提示词列表", padding=10, bootstyle="info")
+        middle_paned.add(self.left_frame, weight=3)
         
-        self.notebook = ttk.Notebook(left_frame)
-        self.notebook.pack(fill="both", expand=True)
+        # Search Bar
+        search_frame = ttk.Frame(self.left_frame)
+        search_frame.pack(fill=X, pady=(0, 5))
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", self._on_search_changed)
+        
+        ttk.Label(search_frame, text="🔍", bootstyle="secondary").pack(side=LEFT, padx=(0, 5))
+        search_entry = ttk.Entry(search_frame, textvariable=self.search_var, bootstyle="secondary")
+        search_entry.pack(side=LEFT, fill=X, expand=YES)
+        
+        ttk.Button(search_frame, text="×", command=lambda: self.search_var.set(""), bootstyle="secondary-outline", width=2).pack(side=LEFT, padx=(5, 0))
+        
+        self.notebook = ttk.Notebook(self.left_frame, bootstyle="info")
+        self.notebook.pack(fill=BOTH, expand=YES)
         
         self.pos_tab = ScrollableFrame(self.notebook)
-        self.pos_tab.bind_mouse_scroll()
         self.neg_tab = ScrollableFrame(self.notebook)
-        self.neg_tab.bind_mouse_scroll()
         
         self.notebook.add(self.pos_tab, text="正面提示词")
         self.notebook.add(self.neg_tab, text="负面提示词")
 
         # Right: Groups Management
-        right_frame = ttk.LabelFrame(middle_frame, text="分组管理", padding=5, width=250)
-        right_frame.pack(side="right", fill="both", expand=False, padx=(5, 0))
-        right_frame.pack_propagate(False) # Fix width
+        right_frame = ttk.Labelframe(middle_paned, text="分组管理", padding=10, bootstyle="warning")
+        middle_paned.add(right_frame, weight=1)
         
         # Group Actions
-        group_actions_frame = ttk.Frame(right_frame)
-        group_actions_frame.pack(fill="x", pady=5)
+        self.group_actions_frame = ttk.Frame(right_frame)
+        self.group_actions_frame.pack(fill=X, pady=(0, 10))
         
-        ttk.Button(group_actions_frame, text="将当前勾选保存为新分组", command=self.create_group).pack(fill="x")
+        self.create_group_btn = ttk.Button(self.group_actions_frame, text="将当前勾选保存为新分组", command=self.create_group, bootstyle="warning-outline")
+        self.create_group_btn.pack(fill=X)
         
-        ttk.Label(right_frame, text="点击分组以选中对应提示词:").pack(anchor="w", pady=(10, 5))
+        self.exit_edit_btn = ttk.Button(self.group_actions_frame, text="退出编辑模式", command=self.exit_edit_mode, bootstyle="danger", state="disabled")
+        # Initially hidden or disabled. Let's pack it but hide it? Or just repack when needed.
+        # For now, let's just keep it packed but disabled/hidden logic handled in methods.
+        
+        # Filter UI
+        filter_frame = ttk.Frame(right_frame)
+        filter_frame.pack(fill=X, pady=(0, 5))
+        
+        ttk.Label(filter_frame, text="筛选:", bootstyle="secondary").pack(side=LEFT)
+        
+        self.group_filter_var = tk.StringVar(value="全部")
+        self.group_filter_combo = ttk.Combobox(filter_frame, textvariable=self.group_filter_var, state="readonly", width=10)
+        self.group_filter_combo.pack(side=LEFT, padx=5, fill=X, expand=YES)
+        self.group_filter_combo.bind("<<ComboboxSelected>>", self._on_group_filter_changed)
+        
+        # Quick Filter Tags Frame
+        self.quick_filter_frame = ttk.Frame(right_frame)
+        self.quick_filter_frame.pack(fill=X, pady=(0, 5))
+        
+        ttk.Label(right_frame, text="点击分组以选中对应提示词:", bootstyle="secondary").pack(anchor="w", pady=(5, 5))
         
         self.groups_container = ScrollableFrame(right_frame)
-        self.groups_container.bind_mouse_scroll()
-        self.groups_container.pack(fill="both", expand=True)
+        self.groups_container.pack(fill=BOTH, expand=YES)
 
         # --- Bottom Section: Result ---
-        bottom_frame = ttk.Frame(self.root)
-        bottom_frame.pack(fill="x", padx=10, pady=10)
+        bottom_frame = ttk.Frame(main_container)
+        bottom_frame.pack(fill=X, pady=(10, 0))
         
         # Positive Result
-        pos_res_frame = ttk.LabelFrame(bottom_frame, text="正面提示词 (英文)", padding=5)
-        pos_res_frame.pack(fill="x", pady=5)
-        self.result_text_pos = scrolledtext.ScrolledText(pos_res_frame, height=3, font=("Arial", 10))
-        self.result_text_pos.pack(fill="x", padx=5, pady=5)
+        pos_res_frame = ttk.Labelframe(bottom_frame, text="正面提示词 (英文)", padding=10, bootstyle="success")
+        pos_res_frame.pack(fill=X, pady=(0, 10))
+        
+        self.result_text_pos = scrolledtext.ScrolledText(pos_res_frame, height=3, font=("Segoe UI", 10))
+        self.result_text_pos.pack(fill=X, padx=5, pady=5)
         
         pos_btn_frame = ttk.Frame(pos_res_frame)
-        pos_btn_frame.pack(fill="x")
-        ttk.Button(pos_btn_frame, text="复制正面", command=lambda: self.copy_to_clipboard(self.result_text_pos)).pack(side="right", padx=5)
+        pos_btn_frame.pack(fill=X)
+        ttk.Button(pos_btn_frame, text="复制正面", command=lambda: self.copy_to_clipboard(self.result_text_pos), bootstyle="success-outline").pack(side=RIGHT)
 
         # Negative Result
-        neg_res_frame = ttk.LabelFrame(bottom_frame, text="负面提示词 (英文)", padding=5)
-        neg_res_frame.pack(fill="x", pady=5)
-        self.result_text_neg = scrolledtext.ScrolledText(neg_res_frame, height=3, font=("Arial", 10))
-        self.result_text_neg.pack(fill="x", padx=5, pady=5)
+        neg_res_frame = ttk.Labelframe(bottom_frame, text="负面提示词 (英文)", padding=10, bootstyle="danger")
+        neg_res_frame.pack(fill=X)
+        
+        self.result_text_neg = scrolledtext.ScrolledText(neg_res_frame, height=3, font=("Segoe UI", 10))
+        self.result_text_neg.pack(fill=X, padx=5, pady=5)
         
         neg_btn_frame = ttk.Frame(neg_res_frame)
-        neg_btn_frame.pack(fill="x")
-        ttk.Button(neg_btn_frame, text="复制负面", command=lambda: self.copy_to_clipboard(self.result_text_neg)).pack(side="right", padx=5)
+        neg_btn_frame.pack(fill=X)
+        ttk.Button(neg_btn_frame, text="复制负面", command=lambda: self.copy_to_clipboard(self.result_text_neg), bootstyle="danger-outline").pack(side=RIGHT)
         
         # Global Actions
         global_btn_frame = ttk.Frame(bottom_frame)
-        global_btn_frame.pack(fill="x", pady=5)
-        ttk.Button(global_btn_frame, text="清空所有选择", command=self.clear_selection).pack(side="right", padx=5)
+        global_btn_frame.pack(fill=X, pady=10)
+        ttk.Button(global_btn_frame, text="清空所有选择", command=self.clear_selection, bootstyle="secondary").pack(side=RIGHT)
 
     def _load_data(self):
         # Clear existing widgets in scrollable frames
+        self._clear_prompt_widgets()
+        for widget in self.groups_container.scrollable_frame.winfo_children():
+            widget.destroy()
+
+        self.prompt_vars = {}
+
+        # Load Prompts and init vars
+        prompts = self.data_manager.get_prompts()
+        for prompt in prompts:
+            var = tk.IntVar()
+            # Callback to update text when checked
+            var.trace_add('write', lambda *args, pid=prompt['id'], v=var: self._on_prompt_toggled(pid, v))
+            self.prompt_vars[prompt['id']] = var
+
+        # Render prompts
+        self._render_prompts()
+
+        # Load Groups
+        self._update_group_filter_options()
+        self._render_groups()
+
+        self.update_result_text()
+
+    def _update_group_filter_options(self):
+        tags = self.data_manager.get_all_tags()
+        values = ["全部"] + tags
+        self.group_filter_combo['values'] = values
+        if self.group_filter_var.get() not in values:
+            self.group_filter_var.set("全部")
+            
+        # Update Quick Filter Buttons
+        for widget in self.quick_filter_frame.winfo_children():
+            widget.destroy()
+            
+        # Helper to set filter
+        def set_filter(t):
+            self.group_filter_var.set(t)
+            self._on_group_filter_changed(None)
+
+        # Use a wrapping grid
+        row = 0
+        col = 0
+        max_cols = 5 
+        
+        # "All" button
+        current_filter = self.group_filter_var.get()
+        style_all = "secondary" if current_filter == "全部" else "secondary-outline"
+        btn_all = ttk.Button(self.quick_filter_frame, text="全部", command=lambda: set_filter("全部"), bootstyle=style_all, padding=2)
+        btn_all.grid(row=row, column=col, padx=2, pady=2, sticky="ew")
+        col += 1
+        
+        for tag in tags:
+            style = "info" if current_filter == tag else "info-outline"
+            btn = ttk.Button(self.quick_filter_frame, text=tag, command=lambda t=tag: set_filter(t), bootstyle=style, padding=2)
+            btn.grid(row=row, column=col, padx=2, pady=2, sticky="ew")
+            col += 1
+            if col >= max_cols:
+                col = 0
+                row += 1
+                
+        # Configure columns to expand
+        for i in range(max_cols):
+            self.quick_filter_frame.columnconfigure(i, weight=1)
+
+    def _on_group_filter_changed(self, event):
+        self._render_groups()
+        # Refresh buttons to update active state
+        self._update_group_filter_options()
+
+    def _render_groups(self):
+        for widget in self.groups_container.scrollable_frame.winfo_children():
+            widget.destroy()
+            
+        filter_tag = self.group_filter_var.get()
+        groups = self.data_manager.get_groups()
+        
+        for group in groups:
+            if filter_tag != "全部":
+                if filter_tag not in group.get('tags', []):
+                    continue
+            self._create_group_widget(group)
+
+    def _clear_prompt_widgets(self):
         for widget in self.pos_tab.scrollable_frame.winfo_children():
             widget.destroy()
         for widget in self.neg_tab.scrollable_frame.winfo_children():
             widget.destroy()
-        for widget in self.groups_container.scrollable_frame.winfo_children():
-            widget.destroy()
-            
-        self.prompt_vars = {}
+
+    def _on_search_changed(self, *args):
+        self._render_prompts()
+
+    def _render_prompts(self):
+        self._clear_prompt_widgets()
+        filter_text = self.search_var.get().strip().lower() if hasattr(self, 'search_var') else ""
         
-        # Load Prompts
         prompts = self.data_manager.get_prompts()
         for prompt in prompts:
+            if filter_text:
+                if filter_text not in prompt['en'].lower() and filter_text not in prompt['cn'].lower():
+                    continue
             self._create_prompt_widget(prompt)
-            
-        # Load Groups
-        groups = self.data_manager.get_groups()
-        for group in groups:
-            self._create_group_widget(group)
-            
-        self.update_result_text()
 
     def _create_prompt_widget(self, prompt):
-        var = tk.IntVar()
-        self.prompt_vars[prompt['id']] = var
-        
-        # Callback to update text when checked
-        var.trace_add('write', lambda *args: self.update_result_text())
+        # Use existing var
+        var = self.prompt_vars.get(prompt['id'])
+        if not var:
+             # Should not happen if _load_data is called correctly, but for safety or single add
+             var = tk.IntVar()
+             var.trace_add('write', lambda *args, pid=prompt['id'], v=var: self._on_prompt_toggled(pid, v))
+             self.prompt_vars[prompt['id']] = var
         
         parent = self.pos_tab.scrollable_frame if prompt.get('type', 'positive') == 'positive' else self.neg_tab.scrollable_frame
+        
+        # Use ttkbootstrap Checkbutton
+        style = "success-round-toggle" if prompt.get('type', 'positive') == 'positive' else "danger-round-toggle"
         
         cb = ttk.Checkbutton(
             parent, 
             text=f"{prompt['cn']} ({prompt['en']})", 
-            variable=var
+            variable=var,
+            bootstyle=style if style else "primary"
         )
-        cb.pack(anchor="w", padx=5, pady=2)
+        cb.pack(anchor="w", padx=5, pady=2, fill=X)
         
         # Context menu for deletion and editing
         menu = tk.Menu(self.root, tearoff=0)
         menu.add_command(label="编辑", command=lambda p=prompt: self.edit_prompt(p))
         menu.add_command(label="删除", command=lambda p=prompt: self.delete_prompt(p))
         
-        cb.bind("<Button-3>", lambda event: menu.post(event.x_root, event.y_root))
+    def _on_prompt_toggled(self, prompt_id, var):
+        if self.loading_group_state:
+            return
+
+        if self.editing_group:
+            if var.get() == 1:
+                self.data_manager.add_prompts_to_group(self.editing_group['name'], [prompt_id])
+                if prompt_id not in self.editing_group['prompt_ids']:
+                    self.editing_group['prompt_ids'].append(prompt_id)
+            else:
+                self.data_manager.remove_prompt_from_group(self.editing_group['name'], prompt_id)
+                if prompt_id in self.editing_group['prompt_ids']:
+                    self.editing_group['prompt_ids'].remove(prompt_id)
+        else:
+            self.update_result_text()
 
     def _create_group_widget(self, group):
         frame = ttk.Frame(self.groups_container.scrollable_frame)
-        frame.pack(fill="x", pady=2)
+        frame.pack(fill=X, pady=2)
         
         # Layout: [Name] [Pos] [Neg] [Add] [X]
         
@@ -232,25 +388,35 @@ class PromptApp:
         btn = ttk.Button(
             frame, 
             text=group['name'], 
-            command=lambda g=group: self.apply_group(g)
+            command=lambda g=group: self.apply_group(g),
+            bootstyle="link"
         )
-        btn.pack(side="left", fill="x", expand=True)
+        btn.pack(side=LEFT, fill=X, expand=YES)
+        
+        # Right click menu for group
+        group_menu = tk.Menu(self.root, tearoff=0)
+        group_menu.add_command(label="编辑分组 (勾选增删)", command=lambda g=group: self.enter_edit_mode(g))
+        group_menu.add_separator()
+        group_menu.add_command(label="重命名", command=lambda g=group: self.rename_group(g))
+        group_menu.add_command(label="更改封面图片", command=lambda g=group: self.change_group_image(g))
+        group_menu.add_command(label="管理标签", command=lambda g=group: self.manage_group_tags(g))
+        btn.bind("<Button-3>", lambda event: group_menu.post(event.x_root, event.y_root))
         
         if group.get('image_path') and os.path.exists(group['image_path']):
             btn.bind("<Enter>", lambda e, path=group['image_path']: self.show_image_preview(e, path))
             btn.bind("<Leave>", self.hide_image_preview)
             
         # Pos Button
-        pos_btn = ttk.Button(frame, text="正", width=3, command=lambda g=group: self.apply_group(g, "positive"))
-        pos_btn.pack(side="left", padx=1)
+        pos_btn = ttk.Button(frame, text="正", width=3, command=lambda g=group: self.apply_group(g, "positive"), bootstyle="success-outline")
+        pos_btn.pack(side=LEFT, padx=1)
         
         # Neg Button
-        neg_btn = ttk.Button(frame, text="负", width=3, command=lambda g=group: self.apply_group(g, "negative"))
-        neg_btn.pack(side="left", padx=1)
+        neg_btn = ttk.Button(frame, text="负", width=3, command=lambda g=group: self.apply_group(g, "negative"), bootstyle="danger-outline")
+        neg_btn.pack(side=LEFT, padx=1)
         
         # Add Button
-        add_btn = ttk.Button(frame, text="+", width=3)
-        add_btn.pack(side="left", padx=1)
+        add_btn = ttk.Button(frame, text="+", width=3, bootstyle="info-outline")
+        add_btn.pack(side=LEFT, padx=1)
         
         # Add Menu
         add_menu = tk.Menu(self.root, tearoff=0)
@@ -262,31 +428,36 @@ class PromptApp:
         # Delete Button
         del_btn = ttk.Button(
             frame,
-            text="X",
+            text="×",
             width=3,
-            command=lambda g=group: self.delete_group(g)
+            command=lambda g=group: self.delete_group(g),
+            bootstyle="secondary-outline"
         )
-        del_btn.pack(side="right", padx=(2,0))
+        del_btn.pack(side=RIGHT, padx=(2,0))
 
     def open_add_to_group_window(self, group):
-        window = tk.Toplevel(self.root)
+        window = ttk.Toplevel(self.root)
         window.title(f"添加提示词到分组: {group['name']}")
-        window.geometry("400x200")
+        window.geometry("500x300")
         
-        ttk.Label(window, text="英文提示词:").pack(pady=5)
-        en_entry = ttk.Entry(window, width=40)
-        en_entry.pack(pady=5)
+        container = ttk.Frame(window, padding=20)
+        container.pack(fill=BOTH, expand=YES)
+        
+        ttk.Label(container, text="英文提示词:").pack(anchor=W, pady=(0, 5))
+        en_entry = ttk.Entry(container)
+        en_entry.pack(fill=X, pady=(0, 15))
         en_entry.focus()
         
-        ttk.Label(window, text="中文翻译:").pack(pady=5)
-        cn_entry = ttk.Entry(window, width=40)
-        cn_entry.pack(pady=5)
+        ttk.Label(container, text="中文翻译:").pack(anchor=W, pady=(0, 5))
+        cn_entry = ttk.Entry(container)
+        cn_entry.pack(fill=X, pady=(0, 15))
         
         type_var = tk.StringVar(value="positive")
-        type_frame = ttk.Frame(window)
-        type_frame.pack(pady=5)
-        ttk.Radiobutton(type_frame, text="正面", variable=type_var, value="positive").pack(side="left", padx=5)
-        ttk.Radiobutton(type_frame, text="负面", variable=type_var, value="negative").pack(side="left", padx=5)
+        type_frame = ttk.Frame(container)
+        type_frame.pack(fill=X, pady=(0, 20))
+        ttk.Label(type_frame, text="类型:").pack(side=LEFT, padx=(0, 10))
+        ttk.Radiobutton(type_frame, text="正面", variable=type_var, value="positive", bootstyle="success-toolbutton").pack(side=LEFT, padx=5)
+        ttk.Radiobutton(type_frame, text="负面", variable=type_var, value="negative", bootstyle="danger-toolbutton").pack(side=LEFT, padx=5)
         
         def confirm():
             en = en_entry.get().strip()
@@ -307,7 +478,7 @@ class PromptApp:
             window.destroy()
             messagebox.showinfo("成功", "已添加到分组")
             
-        ttk.Button(window, text="添加", command=confirm).pack(pady=10)
+        ttk.Button(container, text="添加", command=confirm, bootstyle="primary").pack(fill=X)
 
     def show_image_preview(self, event, image_path):
         if self.image_popup:
@@ -336,26 +507,29 @@ class PromptApp:
             self.image_popup = None
 
     def edit_prompt(self, prompt):
-        edit_window = tk.Toplevel(self.root)
+        edit_window = ttk.Toplevel(self.root)
         edit_window.title("编辑提示词")
-        edit_window.geometry("400x200")
+        edit_window.geometry("500x300")
         
-        ttk.Label(edit_window, text="英文提示词:").grid(row=0, column=0, padx=5, pady=5, sticky="w")
-        en_entry = ttk.Entry(edit_window, width=40)
+        container = ttk.Frame(edit_window, padding=20)
+        container.pack(fill=BOTH, expand=YES)
+        
+        ttk.Label(container, text="英文提示词:").pack(anchor=W, pady=(0, 5))
+        en_entry = ttk.Entry(container)
         en_entry.insert(0, prompt['en'])
-        en_entry.grid(row=0, column=1, padx=5, pady=5)
+        en_entry.pack(fill=X, pady=(0, 15))
         
-        ttk.Label(edit_window, text="中文翻译:").grid(row=1, column=0, padx=5, pady=5, sticky="w")
-        cn_entry = ttk.Entry(edit_window, width=40)
+        ttk.Label(container, text="中文翻译:").pack(anchor=W, pady=(0, 5))
+        cn_entry = ttk.Entry(container)
         cn_entry.insert(0, prompt['cn'])
-        cn_entry.grid(row=1, column=1, padx=5, pady=5)
+        cn_entry.pack(fill=X, pady=(0, 15))
         
         type_var = tk.StringVar(value=prompt.get('type', 'positive'))
-        ttk.Label(edit_window, text="类型:").grid(row=2, column=0, padx=5, pady=5, sticky="w")
-        type_frame = ttk.Frame(edit_window)
-        type_frame.grid(row=2, column=1, padx=5, pady=5, sticky="w")
-        ttk.Radiobutton(type_frame, text="正面", variable=type_var, value="positive").pack(side="left", padx=5)
-        ttk.Radiobutton(type_frame, text="负面", variable=type_var, value="negative").pack(side="left", padx=5)
+        type_frame = ttk.Frame(container)
+        type_frame.pack(fill=X, pady=(0, 20))
+        ttk.Label(type_frame, text="类型:").pack(side=LEFT, padx=(0, 10))
+        ttk.Radiobutton(type_frame, text="正面", variable=type_var, value="positive", bootstyle="success-toolbutton").pack(side=LEFT, padx=5)
+        ttk.Radiobutton(type_frame, text="负面", variable=type_var, value="negative", bootstyle="danger-toolbutton").pack(side=LEFT, padx=5)
         
         def save():
             new_en = en_entry.get().strip()
@@ -368,7 +542,7 @@ class PromptApp:
             else:
                 messagebox.showwarning("错误", "英文提示词不能为空")
                 
-        ttk.Button(edit_window, text="保存", command=save).grid(row=3, column=0, columnspan=2, pady=10)
+        ttk.Button(container, text="保存", command=save, bootstyle="primary").pack(fill=X)
 
     def add_prompt(self):
         en = self.entry_en.get().strip()
@@ -383,12 +557,9 @@ class PromptApp:
             cn = en # Fallback if no CN provided
             
         prompt, is_new = self.data_manager.add_prompt(en, cn, ptype)
-        
-        if is_new:
-            self._create_prompt_widget(prompt)
-        else:
-            self._load_data()
-        
+
+        self._load_data()
+
         self.entry_en.delete(0, tk.END)
         self.entry_cn.delete(0, tk.END)
 
@@ -407,28 +578,39 @@ class PromptApp:
             return
             
         # Ask for group name
-        name_window = tk.Toplevel(self.root)
+        name_window = ttk.Toplevel(self.root)
         name_window.title("创建分组")
-        name_window.geometry("400x200")
+        name_window.geometry("400x250")
         
-        ttk.Label(name_window, text="分组名称:").pack(pady=5)
-        name_entry = ttk.Entry(name_window, width=30)
-        name_entry.pack(pady=5)
+        container = ttk.Frame(name_window, padding=20)
+        container.pack(fill=BOTH, expand=YES)
+        
+        ttk.Label(container, text="分组名称:").pack(anchor=W, pady=(0, 5))
+        name_entry = ttk.Entry(container)
+        name_entry.pack(fill=X, pady=(0, 15))
         name_entry.focus()
         
+        ttk.Label(container, text="标签 (可选，逗号分隔):").pack(anchor=W, pady=(0, 5))
+        tags_entry = ttk.Entry(container)
+        tags_entry.pack(fill=X, pady=(0, 15))
+
         image_path_var = tk.StringVar()
-        
+
         def select_image():
             path = filedialog.askopenfilename(filetypes=[("Images", "*.png;*.jpg;*.jpeg;*.gif;*.bmp")])
             if path:
                 image_path_var.set(path)
                 
-        ttk.Button(name_window, text="选择封面图片 (可选)", command=select_image).pack(pady=5)
-        ttk.Label(name_window, textvariable=image_path_var, wraplength=350).pack(pady=2)
+        ttk.Button(container, text="选择封面图片 (可选)", command=select_image, bootstyle="secondary-outline").pack(fill=X, pady=(0, 5))
+        ttk.Label(container, textvariable=image_path_var, wraplength=350, bootstyle="secondary").pack(pady=(0, 15))
         
         def confirm():
             name = name_entry.get().strip()
             if name:
+                # Parse tags
+                tags_text = tags_entry.get().strip()
+                tags = [t.strip() for t in tags_text.split(',') if t.strip()] if tags_text else []
+                
                 final_image_path = None
                 if image_path_var.get():
                     # Copy image to local folder
@@ -444,16 +626,17 @@ class PromptApp:
                     except Exception as e:
                         print(f"Error copying image: {e}")
                 
-                new_group = self.data_manager.add_group(name, selected_ids, final_image_path)
-                self._create_group_widget(new_group)
+                new_group = self.data_manager.add_group(name, selected_ids, final_image_path, tags)
+                self._update_group_filter_options()
+                self._render_groups()
                 name_window.destroy()
             else:
                 messagebox.showwarning("错误", "分组名称不能为空")
                 
-        ttk.Button(name_window, text="确定", command=confirm).pack(pady=10)
+        ttk.Button(container, text="确定", command=confirm, bootstyle="primary").pack(fill=X)
 
     def open_batch_add_window(self, target_group=None):
-        window = tk.Toplevel(self.root)
+        window = ttk.Toplevel(self.root)
         title = "批量添加提示词"
         if target_group:
             title += f" (添加到分组: {target_group['name']})"
@@ -472,31 +655,31 @@ class PromptApp:
             
         window.protocol("WM_DELETE_WINDOW", on_batch_close)
         
-        main_frame = ttk.Frame(window, padding=10)
-        main_frame.pack(fill="both", expand=True)
+        main_frame = ttk.Frame(window, padding=20)
+        main_frame.pack(fill=BOTH, expand=YES)
         
         # Text areas
         text_frame = ttk.Frame(main_frame)
-        text_frame.pack(fill="both", expand=True)
+        text_frame.pack(fill=BOTH, expand=YES)
         
         # English
-        en_frame = ttk.LabelFrame(text_frame, text="英文提示词 (逗号分隔)")
-        en_frame.pack(side="left", fill="both", expand=True, padx=(0, 5))
-        en_text = scrolledtext.ScrolledText(en_frame, width=30, height=10)
-        en_text.pack(fill="both", expand=True, padx=5, pady=5)
+        en_frame = ttk.Labelframe(text_frame, text="英文提示词 (逗号分隔)", padding=10, bootstyle="primary")
+        en_frame.pack(side=LEFT, fill=BOTH, expand=YES, padx=(0, 10))
+        en_text = scrolledtext.ScrolledText(en_frame, width=30, height=10, font=("Segoe UI", 10))
+        en_text.pack(fill=BOTH, expand=YES)
         
         # Chinese
-        cn_frame = ttk.LabelFrame(text_frame, text="中文翻译 (逗号分隔)")
-        cn_frame.pack(side="right", fill="both", expand=True, padx=(5, 0))
-        cn_text = scrolledtext.ScrolledText(cn_frame, width=30, height=10)
-        cn_text.pack(fill="both", expand=True, padx=5, pady=5)
+        cn_frame = ttk.Labelframe(text_frame, text="中文翻译 (逗号分隔)", padding=10, bootstyle="info")
+        cn_frame.pack(side=RIGHT, fill=BOTH, expand=YES, padx=(10, 0))
+        cn_text = scrolledtext.ScrolledText(cn_frame, width=30, height=10, font=("Segoe UI", 10))
+        cn_text.pack(fill=BOTH, expand=YES)
         
         # Preview Section
-        preview_frame = ttk.LabelFrame(main_frame, text="预览 (解析结果)", padding=5)
-        preview_frame.pack(fill="both", expand=True, pady=5)
+        preview_frame = ttk.Labelframe(main_frame, text="预览 (解析结果)", padding=10, bootstyle="secondary")
+        preview_frame.pack(fill=BOTH, expand=YES, pady=20)
         
         columns = ("en", "cn")
-        preview_tree = ttk.Treeview(preview_frame, columns=columns, show="headings")
+        preview_tree = ttk.Treeview(preview_frame, columns=columns, show="headings", bootstyle="info")
         preview_tree.heading("en", text="英文")
         preview_tree.heading("cn", text="中文")
         preview_tree.column("en", width=300)
@@ -505,8 +688,8 @@ class PromptApp:
         vsb = ttk.Scrollbar(preview_frame, orient="vertical", command=preview_tree.yview)
         preview_tree.configure(yscrollcommand=vsb.set)
         
-        preview_tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        preview_tree.pack(side=LEFT, fill=BOTH, expand=YES)
+        vsb.pack(side=RIGHT, fill=Y)
 
         def parse_input():
             en_raw = en_text.get("1.0", tk.END).strip()
@@ -540,36 +723,38 @@ class PromptApp:
         cn_text.bind("<KeyRelease>", update_preview)
         
         # Options
-        options_frame = ttk.LabelFrame(main_frame, text="选项", padding=5)
-        options_frame.pack(fill="x", pady=10)
+        options_frame = ttk.Labelframe(main_frame, text="选项", padding=10)
+        options_frame.pack(fill=X, pady=(0, 20))
         
         # Type selection for batch
         type_var = tk.StringVar(value="positive")
-        ttk.Label(options_frame, text="提示词类型:").pack(side="left", padx=5)
-        ttk.Radiobutton(options_frame, text="正面", variable=type_var, value="positive").pack(side="left", padx=5)
-        ttk.Radiobutton(options_frame, text="负面", variable=type_var, value="negative").pack(side="left", padx=5)
+        ttk.Label(options_frame, text="提示词类型:").pack(side=LEFT, padx=(0, 10))
+        ttk.Radiobutton(options_frame, text="正面", variable=type_var, value="positive", bootstyle="success-toolbutton").pack(side=LEFT, padx=5)
+        ttk.Radiobutton(options_frame, text="负面", variable=type_var, value="negative", bootstyle="danger-toolbutton").pack(side=LEFT, padx=5)
         
-        ttk.Separator(options_frame, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Separator(options_frame, orient="vertical").pack(side=LEFT, fill=Y, padx=20)
         
         save_group_var = tk.BooleanVar()
         group_name_entry = ttk.Entry(options_frame)
         image_path_var = tk.StringVar()
         
         if not target_group:
-            ttk.Checkbutton(options_frame, text="保存为分组", variable=save_group_var).pack(side="left", padx=5)
+            ttk.Checkbutton(options_frame, text="保存为分组", variable=save_group_var, bootstyle="round-toggle").pack(side=LEFT, padx=(0, 10))
             
-            ttk.Label(options_frame, text="分组名称:").pack(side="left", padx=5)
-            group_name_entry.pack(side="left", padx=5)
+            ttk.Label(options_frame, text="分组名称:").pack(side=LEFT, padx=(0, 5))
+            group_name_entry.pack(side=LEFT, padx=(0, 15))
             
             def select_image():
                 path = filedialog.askopenfilename(filetypes=[("Images", "*.png;*.jpg;*.jpeg;*.gif;*.bmp")])
                 if path:
                     image_path_var.set(path)
+                window.lift()
+                window.focus_force()
             
-            ttk.Button(options_frame, text="选择分组图片", command=select_image).pack(side="left", padx=5)
-            ttk.Label(options_frame, textvariable=image_path_var).pack(side="left", padx=5)
+            ttk.Button(options_frame, text="选择分组图片", command=select_image, bootstyle="secondary-outline").pack(side=LEFT, padx=5)
+            ttk.Label(options_frame, textvariable=image_path_var, bootstyle="secondary").pack(side=LEFT, padx=5)
         else:
-            ttk.Label(options_frame, text=f"将直接添加到分组: {target_group['name']}").pack(side="left", padx=5)
+            ttk.Label(options_frame, text=f"将直接添加到分组: {target_group['name']}", bootstyle="info").pack(side=LEFT, padx=5)
 
         def process_batch():
             en_list, cn_list = parse_input()
@@ -599,6 +784,9 @@ class PromptApp:
             # Create group if requested (only if not adding to existing)
             if not target_group and save_group_var.get():
                 group_name = group_name_entry.get().strip()
+                if not group_name:
+                    group_name = f"新建分组_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+                
                 if group_name:
                     final_image_path = None
                     if image_path_var.get():
@@ -616,12 +804,13 @@ class PromptApp:
                     self.data_manager.add_group(group_name, added_ids, final_image_path)
                     self._load_data() # Reload again to show group
                 else:
+                    # Should not happen with auto-naming
                     messagebox.showwarning("提示", "提示词已添加，但分组名称为空，未创建分组。")
             
             messagebox.showinfo("成功", f"成功添加 {len(added_ids)} 个提示词")
             on_batch_close()
 
-        ttk.Button(main_frame, text="确认添加", command=process_batch).pack(pady=5)
+        ttk.Button(main_frame, text="确认添加", command=process_batch, bootstyle="primary").pack(fill=X, pady=10)
 
     def delete_group(self, group):
         if messagebox.askyesno("确认删除", f"确定要删除分组 '{group['name']}' 吗?"):
@@ -690,10 +879,201 @@ class PromptApp:
             
         self.root.clipboard_clear()
         self.root.clipboard_append(text)
-        messagebox.showinfo("成功", "已复制到剪贴板")
+        
+        toast = ToastNotification(
+            title="复制成功",
+            message="提示词已复制到剪贴板",
+            duration=1500,
+            bootstyle="success"
+        )
+        toast.show_toast()
+
+    def enter_edit_mode(self, group):
+        self.loading_group_state = True
+        self.editing_group = group
+
+        # Update UI to show edit mode
+        self.left_frame.configure(text=f"正在编辑分组: {group['name']} (勾选以添加/移除)", bootstyle="danger")
+        self.create_group_btn.pack_forget()
+        self.exit_edit_btn.pack(fill=X)
+        self.exit_edit_btn.configure(state="normal")
+
+        # Clear current selection
+        for var in self.prompt_vars.values():
+            var.set(0)
+
+        # Check prompts that are in the group
+        for pid in group['prompt_ids']:
+            if pid in self.prompt_vars:
+                self.prompt_vars[pid].set(1)
+        
+        self.loading_group_state = False
+
+    def exit_edit_mode(self):
+        self.editing_group = None
+        
+        # Reset UI
+        self.left_frame.configure(text="提示词列表", bootstyle="info")
+        self.exit_edit_btn.pack_forget()
+        self.create_group_btn.pack(fill=X)
+        
+        # Clear selection
+        self.clear_selection()
+
+    def rename_group(self, group):
+        new_name = simpledialog.askstring("重命名分组", f"请输入新的分组名称 (原名称: {group['name']}):", parent=self.root)
+        if new_name:
+            new_name = new_name.strip()
+            if new_name == group['name']:
+                return
+            
+            if self.data_manager.update_group_name(group['name'], new_name):
+                self._load_data()
+            else:
+                messagebox.showerror("错误", "重命名失败，可能是名称已存在或为空。")
+
+    def change_group_image(self, group):
+        path = filedialog.askopenfilename(filetypes=[("Images", "*.png;*.jpg;*.jpeg;*.gif;*.bmp")])
+        if path:
+            try:
+                ext = os.path.splitext(path)[1]
+                # Use new timestamp to avoid cache issues or overwriting if name is same
+                filename = f"group_{group['name']}_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}{ext}"
+                filename = "".join([c for c in filename if c.isalnum() or c in (' ', '.', '_')]).strip()
+                dest = os.path.join(os.path.dirname(__file__), 'images', filename)
+                shutil.copy2(path, dest)
+                
+                self.data_manager.update_group_image(group['name'], dest)
+                self._load_data()
+            except Exception as e:
+                messagebox.showerror("错误", f"更改图片失败: {e}")
+
+    def manage_group_tags(self, group):
+        tag_window = ttk.Toplevel(self.root)
+        tag_window.title(f"管理分组标签: {group['name']}")
+        
+        # Window geometry management
+        w, h = 500, 400
+        saved_geo = self.data_manager.get_window_geometry("tag_window")
+        if saved_geo:
+            tag_window.geometry(saved_geo)
+        else:
+            # Center relative to parent
+            self.root.update_idletasks()
+            x = self.root.winfo_x() + (self.root.winfo_width() // 2) - (w // 2)
+            y = self.root.winfo_y() + (self.root.winfo_height() // 2) - (h // 2)
+            tag_window.geometry(f"{w}x{h}+{x}+{y}")
+        
+        def on_window_close():
+            self.data_manager.save_window_geometry("tag_window", tag_window.geometry())
+            tag_window.destroy()
+            
+        tag_window.protocol("WM_DELETE_WINDOW", on_window_close)
+        
+        container = ttk.Frame(tag_window, padding=20)
+        container.pack(fill=BOTH, expand=YES)
+        
+        # Top area for input
+        top_frame = ttk.Frame(container)
+        top_frame.pack(side=TOP, fill=X)
+
+        ttk.Label(top_frame, text="标签 (逗号分隔):").pack(anchor=W, pady=(0, 5))
+        tags_entry = ttk.Entry(top_frame)
+        current_tags = group.get('tags', [])
+        tags_entry.insert(0, ', '.join(current_tags))
+        tags_entry.pack(fill=X, pady=(0, 15))
+        tags_entry.focus()
+        
+        ttk.Label(top_frame, text="点击已有标签添加:", bootstyle="secondary").pack(anchor=W, pady=(0, 5))
+        
+        # Define save function
+        def save():
+            tags_text = tags_entry.get().strip()
+            tags = [t.strip() for t in tags_text.split(',') if t.strip()] if tags_text else []
+            
+            if self.data_manager.update_group_tags(group['name'], tags):
+                self._update_group_filter_options()
+                self._render_groups()
+                self.data_manager.save_window_geometry("tag_window", tag_window.geometry())
+                tag_window.destroy()
+            else:
+                messagebox.showerror("错误", "更新标签失败")
+
+        # Bottom area for button (Packed BEFORE scroll frame to ensure visibility)
+        ttk.Button(container, text="保存", command=save, bootstyle="primary").pack(side=BOTTOM, fill=X, pady=(10, 0))
+
+        # Scrollable area for tags (Takes remaining space)
+        tags_scroll = ScrollableFrame(container)
+        tags_scroll.pack(side=TOP, fill=BOTH, expand=YES)
+        
+        all_tags = self.data_manager.get_all_tags()
+        inner_frame = tags_scroll.scrollable_frame
+        
+        if all_tags:
+            row = 0
+            col = 0
+            max_cols = 4
+            for tag in all_tags:
+                def add_tag(t=tag):
+                    current_text = tags_entry.get().strip()
+                    current_list = [x.strip() for x in current_text.split(',') if x.strip()]
+                    if t not in current_list:
+                        current_list.append(t)
+                        tags_entry.delete(0, tk.END)
+                        tags_entry.insert(0, ', '.join(current_list))
+                
+                # Highlight tags already in the group
+                style = "success" if tag in current_tags else "secondary-outline"
+                
+                btn = ttk.Button(inner_frame, text=tag, command=add_tag, bootstyle=style)
+                btn.grid(row=row, column=col, padx=2, pady=2, sticky="ew")
+                
+                col += 1
+                if col >= max_cols:
+                    col = 0
+                    row += 1
+        else:
+            ttk.Label(inner_frame, text="暂无已有标签", bootstyle="secondary").pack(anchor=W)
+
+    def _setup_global_scroll(self):
+        self.root.bind_all("<MouseWheel>", self._on_global_mousewheel)
+        self.root.bind_all("<Button-4>", self._on_global_mousewheel)
+        self.root.bind_all("<Button-5>", self._on_global_mousewheel)
+
+    def _on_global_mousewheel(self, event):
+        # Find widget under mouse
+        x, y = self.root.winfo_pointerxy()
+        try:
+            widget = self.root.winfo_containing(x, y)
+        except KeyError:
+            widget = None
+        
+        if widget:
+            # Check if widget is part of a ScrollableFrame
+            current = widget
+            while current:
+                if isinstance(current, ScrollableFrame):
+                    current.on_mousewheel(event)
+                    return
+                
+                # If we hit a ScrolledText or Text, let it handle its own scrolling
+                # But we need to be careful not to block ScrollableFrame if the Text is just a label inside it.
+                # In this app, ScrolledText is only used for results and batch input, which are NOT inside ScrollableFrame.
+                # So if we are in a ScrollableFrame, we should scroll it.
+                
+                # However, winfo_parent returns a string name, not the object.
+                parent_name = current.winfo_parent()
+                if not parent_name:
+                    break
+                try:
+                    current = self.root.nametowidget(parent_name)
+                except KeyError:
+                    break
 
 if __name__ == "__main__":
-    root = tk.Tk()
+    # Use ttkbootstrap Window
+    app_window = ttk.Window(themename="cosmo")
+    
     # Optional: Try to make it look a bit better on Windows
     try:
         from ctypes import windll
@@ -701,5 +1081,6 @@ if __name__ == "__main__":
     except:
         pass
         
-    app = PromptApp(root)
-    root.mainloop()
+    app = PromptApp(app_window)
+    app_window.mainloop()
+

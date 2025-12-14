@@ -16,6 +16,13 @@ class DataManager:
             if 'type' not in p:
                 p['type'] = 'positive'
                 changed = True
+        
+        if 'groups' in self.data:
+            for g in self.data['groups']:
+                if 'tags' not in g:
+                    g['tags'] = []
+                    changed = True
+
         if changed:
             self.save_data()
 
@@ -95,9 +102,25 @@ class DataManager:
             if prompt['en'] == en_text:
                 # Update if cn is provided and different, or if original cn was same as en (meaning no translation)
                 updated = False
-                if cn_text and (cn_text != prompt['cn'] or prompt['cn'] == prompt['en']):
-                    prompt['cn'] = cn_text
-                    updated = True
+                
+                # Logic to decide whether to update CN
+                # We update if:
+                # 1. The new CN is different from the new EN (user provided a specific translation)
+                #    AND it's different from existing CN (change needed)
+                # OR
+                # 2. The new CN is same as EN (no specific translation provided), 
+                #    BUT the existing CN is ALSO same as EN (no existing translation),
+                #    (and maybe we don't even need to update if they are identical, but logic holds).
+                
+                is_new_cn_fallback = (cn_text == en_text)
+                has_existing_translation = (prompt['cn'] != prompt['en'])
+                
+                if is_new_cn_fallback and has_existing_translation:
+                    # Do not overwrite existing translation with fallback
+                    pass
+                elif cn_text and cn_text != prompt['cn']:
+                     prompt['cn'] = cn_text
+                     updated = True
                 
                 # Also update type if provided and different? 
                 # Usually we might want to respect the new type if the user explicitly adds it again with a type.
@@ -126,17 +149,35 @@ class DataManager:
     def get_prompts(self):
         return self.data['prompts']
 
-    def add_group(self, name, prompt_ids, image_path=None):
+    def add_group(self, name, prompt_ids, image_path=None, tags=None):
+        if tags is None:
+            tags = []
         new_group = {
             "name": name.strip(),
             "prompt_ids": prompt_ids,
-            "image_path": image_path
+            "image_path": image_path,
+            "tags": tags
         }
         # Check if group name exists, overwrite or append? Let's append for now but maybe unique names are better.
         # For simplicity, we allow duplicate names but ideally shouldn't.
         self.data['groups'].append(new_group)
         self.save_data()
         return new_group
+
+    def update_group_tags(self, group_name, tags):
+        for group in self.data['groups']:
+            if group['name'] == group_name:
+                group['tags'] = tags
+                self.save_data()
+                return True
+        return False
+
+    def get_all_tags(self):
+        tags = set()
+        for group in self.data['groups']:
+            for tag in group.get('tags', []):
+                tags.add(tag)
+        return sorted(list(tags))
 
     def update_prompt(self, prompt_id, en_text, cn_text, prompt_type="positive"):
         for prompt in self.data['prompts']:
@@ -183,3 +224,37 @@ class DataManager:
     def delete_group(self, group_name):
         self.data['groups'] = [g for g in self.data['groups'] if g['name'] != group_name]
         self.save_data()
+
+    def remove_prompt_from_group(self, group_name, prompt_id):
+        for group in self.data['groups']:
+            if group['name'] == group_name:
+                if prompt_id in group['prompt_ids']:
+                    group['prompt_ids'].remove(prompt_id)
+                    self.save_data()
+                    return True
+        return False
+
+    def update_group_name(self, old_name, new_name):
+        new_name = new_name.strip()
+        if not new_name:
+            return False
+            
+        # Check if new name already exists
+        for group in self.data['groups']:
+            if group['name'] == new_name:
+                return False
+
+        for group in self.data['groups']:
+            if group['name'] == old_name:
+                group['name'] = new_name
+                self.save_data()
+                return True
+        return False
+
+    def update_group_image(self, group_name, image_path):
+        for group in self.data['groups']:
+            if group['name'] == group_name:
+                group['image_path'] = image_path
+                self.save_data()
+                return True
+        return False
