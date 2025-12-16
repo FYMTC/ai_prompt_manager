@@ -92,6 +92,7 @@ class PromptApp:
         
         self.prompt_vars = {} # map prompt_id to IntVar
         self.group_vars = {} # map group_name to IntVar (if we use checkboxes for groups)
+        self.group_buttons = {} # map group_name to Button widget
         self.image_popup = None # For storing the popup window reference
         self.editing_group = None # Current group being edited
         self.loading_group_state = False
@@ -303,6 +304,7 @@ class PromptApp:
         self._update_group_filter_options()
 
     def _render_groups(self):
+        self.group_buttons = {}
         for widget in self.groups_container.scrollable_frame.winfo_children():
             widget.destroy()
             
@@ -314,6 +316,38 @@ class PromptApp:
                 if filter_tag not in group.get('tags', []):
                     continue
             self._create_group_widget(group)
+            
+        self._update_group_styles()
+
+    def _update_group_styles(self):
+        groups = self.data_manager.get_groups()
+        for group in groups:
+            name = group['name']
+            if name not in self.group_buttons:
+                continue
+                
+            btn = self.group_buttons[name]
+            prompt_ids = group['prompt_ids']
+            
+            if not prompt_ids:
+                btn.configure(bootstyle="link")
+                continue
+                
+            # Check selection status
+            selected_count = 0
+            valid_pids = 0
+            for pid in prompt_ids:
+                if pid in self.prompt_vars:
+                    valid_pids += 1
+                    if self.prompt_vars[pid].get() == 1:
+                        selected_count += 1
+            
+            if valid_pids > 0 and selected_count == valid_pids:
+                btn.configure(bootstyle="primary") # Fully selected
+            elif selected_count > 0:
+                btn.configure(bootstyle="info") # Partially selected
+            else:
+                btn.configure(bootstyle="link") # Not selected
 
     def _clear_prompt_widgets(self):
         for widget in self.pos_tab.scrollable_frame.winfo_children():
@@ -362,6 +396,8 @@ class PromptApp:
         menu.add_command(label="编辑", command=lambda p=prompt: self.edit_prompt(p))
         menu.add_command(label="删除", command=lambda p=prompt: self.delete_prompt(p))
         
+        cb.bind("<Button-3>", lambda event: menu.post(event.x_root, event.y_root))
+        
     def _on_prompt_toggled(self, prompt_id, var):
         if self.loading_group_state:
             return
@@ -392,6 +428,7 @@ class PromptApp:
             bootstyle="link"
         )
         btn.pack(side=LEFT, fill=X, expand=YES)
+        self.group_buttons[group['name']] = btn
         
         # Right click menu for group
         group_menu = tk.Menu(self.root, tearoff=0)
@@ -400,11 +437,14 @@ class PromptApp:
         group_menu.add_command(label="重命名", command=lambda g=group: self.rename_group(g))
         group_menu.add_command(label="更改封面图片", command=lambda g=group: self.change_group_image(g))
         group_menu.add_command(label="管理标签", command=lambda g=group: self.manage_group_tags(g))
+        group_menu.add_separator()
+        group_menu.add_command(label="删除分组", command=lambda g=group: self.delete_group(g))
         btn.bind("<Button-3>", lambda event: group_menu.post(event.x_root, event.y_root))
         
         if group.get('image_path') and os.path.exists(group['image_path']):
             btn.bind("<Enter>", lambda e, path=group['image_path']: self.show_image_preview(e, path))
             btn.bind("<Leave>", self.hide_image_preview)
+            btn.bind("<Double-Button-1>", lambda e, path=group['image_path']: os.startfile(path))
             
         # Pos Button
         pos_btn = ttk.Button(frame, text="正", width=3, command=lambda g=group: self.apply_group(g, "positive"), bootstyle="success-outline")
@@ -869,6 +909,8 @@ class PromptApp:
         
         self.result_text_neg.delete(1.0, tk.END)
         self.result_text_neg.insert(tk.END, ", ".join(neg_prompts))
+        
+        self._update_group_styles()
 
     def copy_to_clipboard(self, text_widget=None):
         if text_widget is None:
