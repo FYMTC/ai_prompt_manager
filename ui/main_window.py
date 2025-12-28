@@ -9,6 +9,7 @@ import os
 import shutil
 import datetime
 import json
+import time
 
 from core.data_manager import DataManager
 from ui.widgets import ScrollableFrame, FlowFrame
@@ -31,13 +32,26 @@ class MainWindow:
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         
         self.prompt_vars = {} # map prompt_id to IntVar
+        self.loaded_prompts_cache = {} # map prompt_id to prompt dict
         self.group_vars = {} # map group_name to IntVar (if we use checkboxes for groups)
         self.group_buttons = {} # map group_name to Button widget
         self.image_popup = None # For storing the popup window reference
         self.editing_group = None # Current group being edited
         self.loading_group_state = False
         
+        # Pagination state
+        self.pos_offset = 0
+        self.neg_offset = 0
+        self.limit = 20
+        self.pos_loaded_all = False
+        self.neg_loaded_all = False
+        
         self._setup_ui()
+        
+        # Force UI update to ensure geometry is calculated before loading data
+        # This fixes the issue where FlowFrame doesn't layout items initially because width is 1
+        self.root.update_idletasks()
+        
         self._load_data()
         self._setup_global_scroll()
 
@@ -110,6 +124,10 @@ class MainWindow:
         
         self.pos_tab = FlowFrame(self.notebook)
         self.neg_tab = FlowFrame(self.notebook)
+        
+        # Bind lazy loading
+        self.pos_tab.on_bottom_reached = self._load_more_pos
+        self.neg_tab.on_bottom_reached = self._load_more_neg
         
         self.notebook.add(self.pos_tab, text="正面提示词")
         self.notebook.add(self.neg_tab, text="负面提示词")
@@ -188,23 +206,96 @@ class MainWindow:
             widget.destroy()
 
         self.prompt_vars = {}
+        self.loaded_prompts_cache = {}
+        
+        # Reset pagination
+        self.pos_offset = 0
+        self.neg_offset = 0
+        self.pos_loaded_all = False
+        self.neg_loaded_all = False
 
-        # Load Prompts and init vars
-        prompts = self.data_manager.get_prompts()
-        for prompt in prompts:
-            var = tk.IntVar()
-            # Callback to update text when checked
-            var.trace_add('write', lambda *args, pid=prompt['id'], v=var: self._on_prompt_toggled(pid, v))
-            self.prompt_vars[prompt['id']] = var
+        # Initial load
+        self._load_more_pos()
+        self._load_more_neg()
 
-        # Render prompts
-        self._render_prompts()
+        # Start background loading
+        self.root.after(100, self._start_background_loading)
 
         # Load Groups
         self._update_group_filter_options()
         self._render_groups()
 
         self.update_result_text()
+
+    def _start_background_loading(self):
+        if self.pos_loaded_all and self.neg_loaded_all:
+            return
+            
+        # Check if scrolling recently (last 0.5s)
+        now = time.time()
+        # Need to check both tabs because user might be scrolling either
+        # But actually we only care about the visible one.
+        # For simplicity, check both.
+        if (hasattr(self.pos_tab, 'last_scroll_time') and now - self.pos_tab.last_scroll_time < 0.5) or \
+           (hasattr(self.neg_tab, 'last_scroll_time') and now - self.neg_tab.last_scroll_time < 0.5):
+             self.root.after(200, self._start_background_loading)
+             return
+            
+        if not self.pos_loaded_all:
+            self._load_more_pos()
+            
+        if not self.neg_loaded_all:
+            self._load_more_neg()
+            
+        self.root.after(200, self._start_background_loading)
+
+    def _load_more_pos(self):
+        if self.pos_loaded_all: return
+        
+        search = self.search_var.get().strip()
+        prompts = self.data_manager.get_prompts(
+            limit=self.limit, 
+            offset=self.pos_offset, 
+            search_query=search, 
+            prompt_type="positive"
+        )
+        
+        if not prompts:
+            self.pos_loaded_all = True
+            return
+            
+        self.pos_tab.freeze()
+        for p in prompts:
+            self._create_prompt_widget(p, self.pos_tab)
+        self.pos_tab.unfreeze()
+            
+        self.pos_offset += len(prompts)
+        if len(prompts) < self.limit:
+            self.pos_loaded_all = True
+
+    def _load_more_neg(self):
+        if self.neg_loaded_all: return
+        
+        search = self.search_var.get().strip()
+        prompts = self.data_manager.get_prompts(
+            limit=self.limit, 
+            offset=self.neg_offset, 
+            search_query=search, 
+            prompt_type="negative"
+        )
+        
+        if not prompts:
+            self.neg_loaded_all = True
+            return
+            
+        self.neg_tab.freeze()
+        for p in prompts:
+            self._create_prompt_widget(p, self.neg_tab)
+        self.neg_tab.unfreeze()
+            
+        self.neg_offset += len(prompts)
+        if len(prompts) < self.limit:
+            self.neg_loaded_all = True
 
     def _update_group_filter_options(self):
         tags = self.data_manager.get_all_tags()
@@ -258,12 +349,9 @@ class MainWindow:
             widget.destroy()
             
         filter_tag = self.group_filter_var.get()
-        groups = self.data_manager.get_groups()
+        groups = self.data_manager.get_groups(tag_filter=filter_tag)
         
         for group in groups:
-            if filter_tag != "全部":
-                if filter_tag not in group.get('tags', []):
-                    continue
             self._create_group_widget(group)
             
         self._update_group_styles()
@@ -286,10 +374,16 @@ class MainWindow:
             selected_count = 0
             valid_pids = 0
             for pid in prompt_ids:
+                # Only check loaded prompts
                 if pid in self.prompt_vars:
                     valid_pids += 1
                     if self.prompt_vars[pid].get() == 1:
                         selected_count += 1
+            
+            # Note: This logic is slightly flawed with lazy loading because not all prompts are loaded.
+            # But for UI feedback it's acceptable to only show status based on loaded prompts.
+            # Or we could query DB for full status, but that might be slow.
+            # For now, let's stick to loaded prompts.
             
             if valid_pids > 0 and selected_count == valid_pids:
                 btn.configure(bootstyle="primary") # Fully selected
@@ -303,31 +397,29 @@ class MainWindow:
         self.neg_tab.clear()
 
     def _on_search_changed(self, *args):
-        self._render_prompts()
+        # Reset pagination and reload
+        self._clear_prompt_widgets()
+        self.pos_offset = 0
+        self.neg_offset = 0
+        self.pos_loaded_all = False
+        self.neg_loaded_all = False
+        
+        self._load_more_pos()
+        self._load_more_neg()
 
     def _render_prompts(self):
-        self._clear_prompt_widgets()
-        filter_text = self.search_var.get().strip().lower() if hasattr(self, 'search_var') else ""
-        
-        prompts = self.data_manager.get_prompts()
-        
-        for prompt in prompts:
-            if filter_text:
-                if filter_text not in prompt['en'].lower() and filter_text not in prompt['cn'].lower():
-                    continue
-            
-            self._create_prompt_widget(prompt)
+        # Deprecated, replaced by _load_more_*
+        pass
 
-    def _create_prompt_widget(self, prompt):
+    def _create_prompt_widget(self, prompt, target_tab):
         # Use existing var
         var = self.prompt_vars.get(prompt['id'])
         if not var:
-             # Should not happen if _load_data is called correctly, but for safety or single add
              var = tk.IntVar()
              var.trace_add('write', lambda *args, pid=prompt['id'], v=var: self._on_prompt_toggled(pid, v))
              self.prompt_vars[prompt['id']] = var
         
-        target_tab = self.pos_tab if prompt.get('type', 'positive') == 'positive' else self.neg_tab
+        self.loaded_prompts_cache[prompt['id']] = prompt
         
         # Define custom styles for Card look
         s = ttk.Style()
@@ -1023,12 +1115,11 @@ class MainWindow:
         # Check all prompts that are in the group
         ids_to_check = group['prompt_ids']
         
-        all_prompts = {p['id']: p for p in self.data_manager.get_prompts()}
-        
         target_pids = []
         for pid in ids_to_check:
+            # Only operate on loaded prompts
             if pid in self.prompt_vars:
-                prompt = all_prompts.get(pid)
+                prompt = self.loaded_prompts_cache.get(pid)
                 if prompt:
                     ptype = prompt.get('type', 'positive')
                     if filter_type is None or ptype == filter_type:
@@ -1056,15 +1147,14 @@ class MainWindow:
         pos_prompts = []
         neg_prompts = []
         
-        all_prompts = self.data_manager.get_prompts()
-        for prompt in all_prompts:
-            pid = prompt['id']
-            if pid in self.prompt_vars and self.prompt_vars[pid].get() == 1:
-                ptype = prompt.get('type', 'positive')
-                if ptype == 'positive':
-                    pos_prompts.append(prompt['en'])
-                else:
-                    neg_prompts.append(prompt['en'])
+        for pid, var in self.prompt_vars.items():
+            if var.get() == 1:
+                prompt = self.loaded_prompts_cache.get(pid)
+                if prompt:
+                    if prompt['type'] == 'positive':
+                        pos_prompts.append(prompt['en'])
+                    else:
+                        neg_prompts.append(prompt['en'])
         
         self.result_text_pos.delete(1.0, tk.END)
         self.result_text_pos.insert(tk.END, ", ".join(pos_prompts))

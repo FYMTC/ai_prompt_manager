@@ -1,6 +1,7 @@
 import ttkbootstrap as ttk
 from ttkbootstrap.constants import *
 import tkinter as tk
+import time
 
 class ScrollableFrame(ttk.Frame):
     def __init__(self, container, *args, **kwargs):
@@ -29,10 +30,13 @@ class ScrollableFrame(ttk.Frame):
         self.accumulator = 0.0
         self.after_id = None
         
-        # Bind mouse wheel - REMOVED local binding to use global handler
-        # self.bind_mouse_scroll()
+        # Callback for bottom reached
+        self.on_bottom_reached = None
+        
+        self.last_scroll_time = 0
 
     def on_mousewheel(self, event):
+        self.last_scroll_time = time.time()
         delta = 0
         if event.num == 5:
             delta = 1
@@ -57,6 +61,13 @@ class ScrollableFrame(ttk.Frame):
             self.canvas.yview_scroll(scroll_amount, "units")
             self.accumulator -= scroll_amount
             
+            # Check if bottom reached
+            if self.on_bottom_reached:
+                # yview returns (top, bottom) fractions
+                _, bottom = self.canvas.yview()
+                if bottom >= 0.99: # Close enough to bottom
+                    self.on_bottom_reached()
+            
         self.velocity *= self.friction
         
         if abs(self.velocity) < 0.1:
@@ -65,6 +76,12 @@ class ScrollableFrame(ttk.Frame):
             self.after_id = None
         else:
             self.after_id = self.after(10, self._inertia_loop)
+
+    def check_bottom(self):
+        if self.on_bottom_reached:
+            _, bottom = self.canvas.yview()
+            if bottom >= 0.99:
+                self.on_bottom_reached()
 
 class FlowFrame(ttk.Frame):
     def __init__(self, container, *args, **kwargs):
@@ -90,6 +107,25 @@ class FlowFrame(ttk.Frame):
         self.friction = 0.9
         self.accumulator = 0.0
         self.after_id = None
+        
+        # Callback for bottom reached
+        self.on_bottom_reached = None
+        
+        self.last_scroll_time = 0
+        
+        # Layout freezing to improve performance during batch updates
+        self.layout_frozen = False
+        
+        # Incremental layout state
+        self.layout_cursor = (5, 5, 0) # x, y, max_h
+        self.placed_index = 0
+
+    def freeze(self):
+        self.layout_frozen = True
+
+    def unfreeze(self):
+        self.layout_frozen = False
+        self._layout_from_cursor()
 
     def _on_canvas_configure(self, event):
         # Resize the inner frame to match canvas width
@@ -98,7 +134,8 @@ class FlowFrame(ttk.Frame):
 
     def add(self, widget, padx=5, pady=5):
         self.widgets.append((widget, padx, pady))
-        self.reflow()
+        if not self.layout_frozen:
+            self._layout_from_cursor()
 
     def clear(self):
         for w, _, _ in self.widgets:
@@ -107,14 +144,27 @@ class FlowFrame(ttk.Frame):
         self.reflow()
 
     def reflow(self):
+        # Reset cursor for full reflow
+        self.layout_cursor = (5, 5, 0)
+        self.placed_index = 0
+        self._layout_from_cursor()
+
+    def _layout_from_cursor(self):
         width = self.canvas.winfo_width()
-        if width < 10: return
         
-        cur_x = 5
-        cur_y = 5
-        max_h = 0
+        # Fallback if width is not yet determined (e.g. during initialization)
+        if width < 10:
+            # Try to get width from master or default to a reasonable value
+            # This ensures widgets are placed even if the window hasn't fully rendered yet
+            width = self.master.winfo_width()
+            if width < 10:
+                width = 800 # Default fallback
         
-        for widget, padx, pady in self.widgets:
+        cur_x, cur_y, max_h = self.layout_cursor
+        
+        # Iterate only unplaced widgets
+        for i in range(self.placed_index, len(self.widgets)):
+            widget, padx, pady = self.widgets[i]
             w = widget.winfo_reqwidth()
             h = widget.winfo_reqheight()
             
@@ -127,11 +177,15 @@ class FlowFrame(ttk.Frame):
             cur_x += w + padx
             max_h = max(max_h, h)
             
+        self.layout_cursor = (cur_x, cur_y, max_h)
+        self.placed_index = len(self.widgets)
+        
         total_height = cur_y + max_h + 10
         self.scrollable_frame.configure(height=total_height)
         self.canvas.configure(scrollregion=(0, 0, width, total_height))
 
     def on_mousewheel(self, event):
+        self.last_scroll_time = time.time()
         delta = 0
         if event.num == 5:
             delta = 1
@@ -156,6 +210,12 @@ class FlowFrame(ttk.Frame):
             self.canvas.yview_scroll(scroll_amount, "units")
             self.accumulator -= scroll_amount
             
+            # Check if bottom reached
+            if self.on_bottom_reached:
+                _, bottom = self.canvas.yview()
+                if bottom >= 0.99:
+                    self.on_bottom_reached()
+            
         self.velocity *= self.friction
         
         if abs(self.velocity) < 1:
@@ -164,3 +224,9 @@ class FlowFrame(ttk.Frame):
             self.after_id = None
         else:
             self.after_id = self.after(10, self._inertia_loop)
+
+    def check_bottom(self):
+        if self.on_bottom_reached:
+            _, bottom = self.canvas.yview()
+            if bottom >= 0.99:
+                self.on_bottom_reached()
