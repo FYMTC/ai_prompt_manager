@@ -5,7 +5,9 @@ DATA_FILE = 'data.json'
 
 class DataManager:
     def __init__(self):
-        self.filepath = os.path.join(os.path.dirname(__file__), DATA_FILE)
+        # Go up one level from core/ to find data.json
+        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.filepath = os.path.join(base_dir, DATA_FILE)
         self.data = self.load_data()
         self.migrate_data()
         self.deduplicate_prompts()
@@ -100,39 +102,24 @@ class DataManager:
         # Check for existing
         for prompt in self.data['prompts']:
             if prompt['en'] == en_text:
-                # Update if cn is provided and different, or if original cn was same as en (meaning no translation)
                 updated = False
-                
-                # Logic to decide whether to update CN
-                # We update if:
-                # 1. The new CN is different from the new EN (user provided a specific translation)
-                #    AND it's different from existing CN (change needed)
-                # OR
-                # 2. The new CN is same as EN (no specific translation provided), 
-                #    BUT the existing CN is ALSO same as EN (no existing translation),
-                #    (and maybe we don't even need to update if they are identical, but logic holds).
-                
                 is_new_cn_fallback = (cn_text == en_text)
                 has_existing_translation = (prompt['cn'] != prompt['en'])
                 
                 if is_new_cn_fallback and has_existing_translation:
-                    # Do not overwrite existing translation with fallback
                     pass
                 elif cn_text and cn_text != prompt['cn']:
                      prompt['cn'] = cn_text
                      updated = True
                 
-                # Also update type if provided and different? 
-                # Usually we might want to respect the new type if the user explicitly adds it again with a type.
                 if prompt.get('type') != prompt_type:
                     prompt['type'] = prompt_type
                     updated = True
                     
                 if updated:
                     self.save_data()
-                return prompt, False # False means not new
+                return prompt, False
 
-        # Generate a simple ID based on max existing ID or 1
         existing_ids = [p['id'] for p in self.data['prompts']]
         new_id = max(existing_ids) + 1 if existing_ids else 1
         
@@ -144,7 +131,7 @@ class DataManager:
         }
         self.data['prompts'].append(new_prompt)
         self.save_data()
-        return new_prompt, True # True means new
+        return new_prompt, True
 
     def get_prompts(self):
         return self.data['prompts']
@@ -158,8 +145,6 @@ class DataManager:
             "image_path": image_path,
             "tags": tags
         }
-        # Check if group name exists, overwrite or append? Let's append for now but maybe unique names are better.
-        # For simplicity, we allow duplicate names but ideally shouldn't.
         self.data['groups'].append(new_group)
         self.save_data()
         return new_group
@@ -194,7 +179,6 @@ class DataManager:
     def add_prompts_to_group(self, group_name, prompt_ids):
         for group in self.data['groups']:
             if group['name'] == group_name:
-                # Avoid duplicates in group
                 current_ids = set(group['prompt_ids'])
                 for pid in prompt_ids:
                     if pid not in current_ids:
@@ -215,7 +199,6 @@ class DataManager:
 
     def delete_prompt(self, prompt_id):
         self.data['prompts'] = [p for p in self.data['prompts'] if p['id'] != prompt_id]
-        # Also remove from groups
         for group in self.data['groups']:
             if prompt_id in group['prompt_ids']:
                 group['prompt_ids'].remove(prompt_id)
@@ -238,12 +221,9 @@ class DataManager:
         new_name = new_name.strip()
         if not new_name:
             return False
-            
-        # Check if new name already exists
         for group in self.data['groups']:
             if group['name'] == new_name:
                 return False
-
         for group in self.data['groups']:
             if group['name'] == old_name:
                 group['name'] = new_name
