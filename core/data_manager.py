@@ -7,8 +7,9 @@ DB_FILE = 'data.db'
 JSON_DATA_FILE = 'data.json'
 
 class DataManager:
-    def __init__(self):
-        base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    def __init__(self, base_dir=None):
+        if base_dir is None:
+            base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.db_path = os.path.join(base_dir, DB_FILE)
         self.json_path = os.path.join(base_dir, JSON_DATA_FILE)
         
@@ -16,7 +17,12 @@ class DataManager:
         self._migrate_from_json_if_needed()
 
     def _get_conn(self):
-        return sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=10)
+        # Ensure ON DELETE CASCADE and other FK constraints actually apply.
+        conn.execute("PRAGMA foreign_keys = ON;")
+        # Improve concurrency for read-heavy GUI usage.
+        conn.execute("PRAGMA journal_mode = WAL;")
+        return conn
 
     def _init_db(self):
         conn = self._get_conn()
@@ -70,6 +76,13 @@ class DataManager:
                 value TEXT
             )
         ''')
+
+        # Indexes for faster filtering/search.
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_prompts_type_id ON prompts(type, id)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_prompts_en ON prompts(en)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_prompts_cn ON prompts(cn)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_group_tags_tag ON group_tags(tag)")
+        cursor.execute("CREATE INDEX IF NOT EXISTS idx_group_prompts_group_id ON group_prompts(group_id)")
         
         conn.commit()
         conn.close()
@@ -373,9 +386,11 @@ class DataManager:
             }
         except sqlite3.IntegrityError as e:
             print(f"Add group failed (IntegrityError): {e}")
+            conn.rollback()
             return None
         except Exception as e:
             print(f"Add group failed: {e}")
+            conn.rollback()
             raise e
         finally:
             conn.close()

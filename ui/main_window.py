@@ -41,13 +41,12 @@ class MainWindow:
         self.loading_group_state = False
         
         # Pagination state
-        self.pos_offset = 0
-        self.neg_offset = 0
         self.limit = 20
-        self.pos_loaded_all = False
-        self.neg_loaded_all = False
+        self._paging_all = {"pos_offset": 0, "neg_offset": 0, "pos_loaded_all": False, "neg_loaded_all": False}
+        self._paging_search = {"pos_offset": 0, "neg_offset": 0, "pos_loaded_all": False, "neg_loaded_all": False}
         
         self._setup_ui()
+        self._init_prompt_card_styles()
         
         # Force UI update to ensure geometry is calculated before loading data
         # This fixes the issue where FlowFrame doesn't layout items initially because width is 1
@@ -67,6 +66,48 @@ class MainWindow:
     def on_close(self):
         self.data_manager.save_window_geometry("main", self.root.geometry())
         self.root.destroy()
+
+    def _init_prompt_card_styles(self):
+        # Cache card styles (positive/negative) once to avoid per-widget style work.
+        s = ttk.Style()
+
+        def build(color_key: str, bg_tint: str):
+            accent_color = s.colors.get(color_key)
+            style_name = f"Card.{color_key}.TCheckbutton"
+
+            # Force layout to be like a Button (no checkmark indicator)
+            try:
+                s.layout(style_name, s.layout("TButton"))
+            except Exception:
+                pass
+
+            s.configure(
+                style_name,
+                foreground="black",
+                background="white",
+                bordercolor="#cccccc",
+                lightcolor="#cccccc",
+                darkcolor="#cccccc",
+                borderwidth=1,
+                relief="solid",
+                padding=5,
+                anchor="center",
+            )
+
+            s.map(
+                style_name,
+                foreground=[("selected", "black"), ("active", "black")],
+                background=[("selected", bg_tint), ("active", "white")],
+                bordercolor=[("selected", accent_color), ("active", accent_color)],
+                lightcolor=[("selected", accent_color), ("active", accent_color)],
+                darkcolor=[("selected", accent_color), ("active", accent_color)],
+                relief=[("pressed", "solid"), ("!pressed", "solid")],
+            )
+
+            return style_name
+
+        self._prompt_card_style_positive = build("success", "#e6fffa")
+        self._prompt_card_style_negative = build("danger", "#ffe6e6")
 
     def _setup_ui(self):
         # Main container with padding
@@ -236,11 +277,9 @@ class MainWindow:
         self.prompt_widgets = {} # Cache widgets for updates
         self.loaded_prompts_cache = {}
         
-        # Reset pagination
-        self.pos_offset = 0
-        self.neg_offset = 0
-        self.pos_loaded_all = False
-        self.neg_loaded_all = False
+        # Reset pagination state (ALL + SEARCH)
+        self._paging_all = {"pos_offset": 0, "neg_offset": 0, "pos_loaded_all": False, "neg_loaded_all": False}
+        self._paging_search = {"pos_offset": 0, "neg_offset": 0, "pos_loaded_all": False, "neg_loaded_all": False}
         
         # Ensure we are in ALL mode
         self.search_var.set("")
@@ -265,7 +304,7 @@ class MainWindow:
         self.update_result_text()
 
     def _start_background_loading(self):
-        if self.pos_loaded_all and self.neg_loaded_all:
+        if self._paging_all["pos_loaded_all"] and self._paging_all["neg_loaded_all"]:
             return
             
         # Check if scrolling recently (last 0.5s)
@@ -282,10 +321,10 @@ class MainWindow:
              self.root.after(1000, self._start_background_loading)
              return
 
-        if not self.pos_loaded_all:
+        if not self._paging_all["pos_loaded_all"]:
             self._load_more_pos(target=self.pos_tab_all)
             
-        if not self.neg_loaded_all:
+        if not self._paging_all["neg_loaded_all"]:
             self._load_more_neg(target=self.neg_tab_all)
             
         self.root.after(200, self._start_background_loading)
@@ -299,7 +338,9 @@ class MainWindow:
         if target == self.pos_tab_all and search:
             return
 
-        if self.pos_loaded_all and not search: return
+        paging = self._paging_search if target == self.pos_tab_search else self._paging_all
+        if paging["pos_loaded_all"]:
+            return
         
         # For search, we don't use the global offset/loaded_all flags the same way
         # Or we do?
@@ -307,7 +348,7 @@ class MainWindow:
         # Search view should probably manage its own state or just load all.
         # But to reuse code, let's assume we are loading for the current view.
         
-        offset = self.pos_offset
+        offset = paging["pos_offset"]
         
         prompts = self.data_manager.get_prompts(
             limit=self.limit, 
@@ -317,7 +358,7 @@ class MainWindow:
         )
         
         if not prompts:
-            if not search: self.pos_loaded_all = True
+            paging["pos_loaded_all"] = True
             return
             
         target.freeze()
@@ -325,9 +366,9 @@ class MainWindow:
             self._create_prompt_widget(p, target)
         target.unfreeze()
             
-        self.pos_offset += len(prompts)
-        if len(prompts) < self.limit and not search:
-            self.pos_loaded_all = True
+        paging["pos_offset"] += len(prompts)
+        if len(prompts) < self.limit:
+            paging["pos_loaded_all"] = True
 
     def _load_more_neg(self, target=None):
         if target is None: target = self.neg_tab
@@ -336,9 +377,11 @@ class MainWindow:
         if target == self.neg_tab_all and search:
             return
 
-        if self.neg_loaded_all and not search: return
+        paging = self._paging_search if target == self.neg_tab_search else self._paging_all
+        if paging["neg_loaded_all"]:
+            return
         
-        offset = self.neg_offset
+        offset = paging["neg_offset"]
         
         prompts = self.data_manager.get_prompts(
             limit=self.limit, 
@@ -348,7 +391,7 @@ class MainWindow:
         )
         
         if not prompts:
-            if not search: self.neg_loaded_all = True
+            paging["neg_loaded_all"] = True
             return
             
         target.freeze()
@@ -356,9 +399,9 @@ class MainWindow:
             self._create_prompt_widget(p, target)
         target.unfreeze()
             
-        self.neg_offset += len(prompts)
-        if len(prompts) < self.limit and not search:
-            self.neg_loaded_all = True
+        paging["neg_offset"] += len(prompts)
+        if len(prompts) < self.limit:
+            paging["neg_loaded_all"] = True
 
     def _update_group_filter_options(self):
         tags = self.data_manager.get_all_tags()
@@ -517,14 +560,10 @@ class MainWindow:
         self.pos_tab = self.pos_tab_search
         self.neg_tab = self.neg_tab_search
         
-        # Reset pagination for SEARCH
+        # Reset pagination for SEARCH (do not touch ALL state)
         self.pos_tab_search.clear()
         self.neg_tab_search.clear()
-        
-        self.pos_offset = 0
-        self.neg_offset = 0
-        self.pos_loaded_all = False
-        self.neg_loaded_all = False
+        self._paging_search = {"pos_offset": 0, "neg_offset": 0, "pos_loaded_all": False, "neg_loaded_all": False}
         
         self._load_more_pos(target=self.pos_tab_search)
         self._load_more_neg(target=self.neg_tab_search)
@@ -542,46 +581,9 @@ class MainWindow:
              self.prompt_vars[prompt['id']] = var
         
         self.loaded_prompts_cache[prompt['id']] = prompt
-        
-        # Define custom styles for Card look
-        s = ttk.Style()
+
         is_pos = prompt.get('type', 'positive') == 'positive'
-        color_key = "success" if is_pos else "danger"
-        accent_color = s.colors.get(color_key)
-        
-        # Custom style name
-        style_name = f"Card.{color_key}.TCheckbutton"
-        
-        # Force layout to be like a Button (no checkmark indicator)
-        try:
-            s.layout(style_name, s.layout("TButton"))
-        except:
-            pass
-            
-        # Configure visual appearance
-        s.configure(style_name,
-            foreground="black",
-            background="white",
-            bordercolor="#cccccc", # Gray border
-            lightcolor="#cccccc",
-            darkcolor="#cccccc",
-            borderwidth=1,
-            relief="solid",
-            padding=5,
-            anchor="center"
-        )
-        
-        # Map states
-        bg_tint = "#e6fffa" if is_pos else "#ffe6e6" # Very light tint
-        
-        s.map(style_name,
-            foreground=[('selected', 'black'), ('active', 'black')],
-            background=[('selected', bg_tint), ('active', 'white')], 
-            bordercolor=[('selected', accent_color), ('active', accent_color)],
-            lightcolor=[('selected', accent_color), ('active', accent_color)],
-            darkcolor=[('selected', accent_color), ('active', accent_color)],
-            relief=[('pressed', 'solid'), ('!pressed', 'solid')] # Keep solid border
-        )
+        style_name = self._prompt_card_style_positive if is_pos else self._prompt_card_style_negative
         
         cb = ttk.Checkbutton(
             target_tab.scrollable_frame, 
@@ -590,9 +592,6 @@ class MainWindow:
             style=style_name,
             padding=5
         )
-        
-        # Bind right click for context menu
-        cb.bind("<Button-3>", lambda e, p=prompt: self._show_context_menu(e, p))
         
         self.prompt_widgets[prompt['id']] = cb
         target_tab.add(cb)
@@ -1017,9 +1016,6 @@ class MainWindow:
         main_frame = ttk.Frame(window, padding=20)
         main_frame.pack(fill=BOTH, expand=YES)
         
-        main_frame = ttk.Frame(window, padding=20)
-        main_frame.pack(fill=BOTH, expand=YES)
-        
         # Input Notebook
         input_notebook = ttk.Notebook(main_frame)
         input_notebook.pack(fill=BOTH, expand=YES, pady=(0, 10))
@@ -1184,34 +1180,21 @@ class MainWindow:
                                 final_image_path = dest
                             except Exception as e:
                                 print(f"Error copying image: {e}")
-                                
-                        self.data_manager.add_group(group_info['name'], added_ids, final_image_path)
-                        
-                        # Handle potential duplicate name by checking result (if wrapper modifies to return status)
-                        # Or better: We should check existing names first. 
-                        # But since we are in a thread, let's just use a unique name generator in wrapper
-                        # or catch it here.
-                        # Wait, data_manager.add_group returns dict on success, None on failure.
-                        # We should check that.
-                        
-                        # Actually, let's implement the auto-rename login in UI thread or before call?
-                        # No, we can do it here. 
-                        # But checking DB for existing name requires DB access, which we have.
-                        
-                        # Let's try to add, if None, append suffix loop.
-                        # But self.data_manager.add_group catches the exception and returns None.
-                        # So we can just loop.
-                        
-                        current_name = group_info['name']
-                        res = self.data_manager.add_group(current_name, added_ids, final_image_path)
-                        attempt = 1
-                        while res is None and attempt < 20: # Limit attempts
-                             new_name = f"{current_name}_{attempt}"
-                             res = self.data_manager.add_group(new_name, added_ids, final_image_path)
-                             attempt += 1
-                        
-                        if res:
-                             group_info['name'] = res['name'] # Update with final name used
+                        base_name = group_info['name'].strip()
+                        if not base_name:
+                            base_name = f"新建分组_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
+
+                        # Ensure add_group is attempted only once per candidate name.
+                        # On name conflict, append suffix and retry.
+                        res = None
+                        for attempt in range(0, 20):
+                            name_to_try = base_name if attempt == 0 else f"{base_name}_{attempt}"
+                            res = self.data_manager.add_group(name_to_try, added_ids, final_image_path)
+                            if res is not None:
+                                group_info['name'] = res['name']
+                                break
+                        if res is None:
+                            raise RuntimeError("创建分组失败：名称冲突或数据写入失败")
                     
                     self.root.after(0, lambda: on_batch_complete(len(added_ids)))
                     
