@@ -10,6 +10,7 @@ import shutil
 import datetime
 import json
 import time
+import threading
 
 from core.data_manager import DataManager
 from ui.widgets import ScrollableFrame, FlowFrame
@@ -122,15 +123,39 @@ class MainWindow:
         self.notebook = ttk.Notebook(self.left_frame, bootstyle="info")
         self.notebook.pack(fill=BOTH, expand=YES)
         
-        self.pos_tab = FlowFrame(self.notebook)
-        self.neg_tab = FlowFrame(self.notebook)
+        # --- Positive Tab Structure ---
+        self.pos_container = ttk.Frame(self.notebook)
+        self.notebook.add(self.pos_container, text="正面提示词")
+        
+        # Two FlowFrames: One for ALL, one for SEARCH
+        self.pos_tab_all = FlowFrame(self.pos_container)
+        self.pos_tab_search = FlowFrame(self.pos_container)
+        
+        # Initially show ALL
+        self.pos_tab_all.pack(fill=BOTH, expand=YES)
+        
+        # Alias for compatibility with existing code (will point to currently active one if needed, 
+        # but mostly we need to know which one to load into)
+        # Actually, let's make self.pos_tab a property or just update references.
+        # Updating references is safer.
+        self.pos_tab = self.pos_tab_all # Default
+        
+        # --- Negative Tab Structure ---
+        self.neg_container = ttk.Frame(self.notebook)
+        self.notebook.add(self.neg_container, text="负面提示词")
+        
+        self.neg_tab_all = FlowFrame(self.neg_container)
+        self.neg_tab_search = FlowFrame(self.neg_container)
+        
+        self.neg_tab_all.pack(fill=BOTH, expand=YES)
+        self.neg_tab = self.neg_tab_all # Default
         
         # Bind lazy loading
-        self.pos_tab.on_bottom_reached = self._load_more_pos
-        self.neg_tab.on_bottom_reached = self._load_more_neg
+        self.pos_tab_all.on_bottom_reached = lambda: self._load_more_pos(target=self.pos_tab_all)
+        self.pos_tab_search.on_bottom_reached = lambda: self._load_more_pos(target=self.pos_tab_search)
         
-        self.notebook.add(self.pos_tab, text="正面提示词")
-        self.notebook.add(self.neg_tab, text="负面提示词")
+        self.neg_tab_all.on_bottom_reached = lambda: self._load_more_neg(target=self.neg_tab_all)
+        self.neg_tab_search.on_bottom_reached = lambda: self._load_more_neg(target=self.neg_tab_search)
 
         # Right: Groups Management
         right_frame = ttk.Labelframe(middle_paned, text="分组管理", padding=10, bootstyle="warning")
@@ -201,11 +226,14 @@ class MainWindow:
 
     def _load_data(self):
         # Clear existing widgets in scrollable frames
-        self._clear_prompt_widgets()
-        for widget in self.groups_container.scrollable_frame.winfo_children():
-            widget.destroy()
-
+        # Only clear ALL tabs, as this is a full reload
+        self.pos_tab_all.clear()
+        self.neg_tab_all.clear()
+        self.pos_tab_search.clear()
+        self.neg_tab_search.clear()
+        
         self.prompt_vars = {}
+        self.prompt_widgets = {} # Cache widgets for updates
         self.loaded_prompts_cache = {}
         
         # Reset pagination
@@ -213,10 +241,19 @@ class MainWindow:
         self.neg_offset = 0
         self.pos_loaded_all = False
         self.neg_loaded_all = False
+        
+        # Ensure we are in ALL mode
+        self.search_var.set("")
+        self.pos_tab_all.pack(fill=BOTH, expand=YES)
+        self.neg_tab_all.pack(fill=BOTH, expand=YES)
+        self.pos_tab_search.pack_forget()
+        self.neg_tab_search.pack_forget()
+        self.pos_tab = self.pos_tab_all
+        self.neg_tab = self.neg_tab_all
 
         # Initial load
-        self._load_more_pos()
-        self._load_more_neg()
+        self._load_more_pos(target=self.pos_tab_all)
+        self._load_more_neg(target=self.neg_tab_all)
 
         # Start background loading
         self.root.after(100, self._start_background_loading)
@@ -233,68 +270,94 @@ class MainWindow:
             
         # Check if scrolling recently (last 0.5s)
         now = time.time()
-        # Need to check both tabs because user might be scrolling either
-        # But actually we only care about the visible one.
-        # For simplicity, check both.
+        # Check active tabs
         if (hasattr(self.pos_tab, 'last_scroll_time') and now - self.pos_tab.last_scroll_time < 0.5) or \
            (hasattr(self.neg_tab, 'last_scroll_time') and now - self.neg_tab.last_scroll_time < 0.5):
              self.root.after(200, self._start_background_loading)
              return
             
+        # Only background load if we are in "All" mode (empty search)
+        # If searching, we load everything at once or on demand, but usually we don't want background loading interfering
+        if self.search_var.get().strip():
+             self.root.after(1000, self._start_background_loading)
+             return
+
         if not self.pos_loaded_all:
-            self._load_more_pos()
+            self._load_more_pos(target=self.pos_tab_all)
             
         if not self.neg_loaded_all:
-            self._load_more_neg()
+            self._load_more_neg(target=self.neg_tab_all)
             
         self.root.after(200, self._start_background_loading)
 
-    def _load_more_pos(self):
-        if self.pos_loaded_all: return
+    def _load_more_pos(self, target=None):
+        if target is None: target = self.pos_tab
         
+        # If we are loading into "All" tab but search is active, abort
+        # (This prevents background loader from messing up search results)
         search = self.search_var.get().strip()
+        if target == self.pos_tab_all and search:
+            return
+
+        if self.pos_loaded_all and not search: return
+        
+        # For search, we don't use the global offset/loaded_all flags the same way
+        # Or we do?
+        # Let's keep it simple: Global flags are for "All" view.
+        # Search view should probably manage its own state or just load all.
+        # But to reuse code, let's assume we are loading for the current view.
+        
+        offset = self.pos_offset
+        
         prompts = self.data_manager.get_prompts(
             limit=self.limit, 
-            offset=self.pos_offset, 
+            offset=offset, 
             search_query=search, 
             prompt_type="positive"
         )
         
         if not prompts:
-            self.pos_loaded_all = True
+            if not search: self.pos_loaded_all = True
             return
             
-        self.pos_tab.freeze()
+        target.freeze()
         for p in prompts:
-            self._create_prompt_widget(p, self.pos_tab)
-        self.pos_tab.unfreeze()
+            self._create_prompt_widget(p, target)
+        target.unfreeze()
             
         self.pos_offset += len(prompts)
-        if len(prompts) < self.limit:
+        if len(prompts) < self.limit and not search:
             self.pos_loaded_all = True
 
-    def _load_more_neg(self):
-        if self.neg_loaded_all: return
+    def _load_more_neg(self, target=None):
+        if target is None: target = self.neg_tab
         
         search = self.search_var.get().strip()
+        if target == self.neg_tab_all and search:
+            return
+
+        if self.neg_loaded_all and not search: return
+        
+        offset = self.neg_offset
+        
         prompts = self.data_manager.get_prompts(
             limit=self.limit, 
-            offset=self.neg_offset, 
+            offset=offset, 
             search_query=search, 
             prompt_type="negative"
         )
         
         if not prompts:
-            self.neg_loaded_all = True
+            if not search: self.neg_loaded_all = True
             return
             
-        self.neg_tab.freeze()
+        target.freeze()
         for p in prompts:
-            self._create_prompt_widget(p, self.neg_tab)
-        self.neg_tab.unfreeze()
+            self._create_prompt_widget(p, target)
+        target.unfreeze()
             
         self.neg_offset += len(prompts)
-        if len(prompts) < self.limit:
+        if len(prompts) < self.limit and not search:
             self.neg_loaded_all = True
 
     def _update_group_filter_options(self):
@@ -349,15 +412,19 @@ class MainWindow:
             widget.destroy()
             
         filter_tag = self.group_filter_var.get()
-        groups = self.data_manager.get_groups(tag_filter=filter_tag)
+        # Force refresh from DB if it's a new import
+        self.groups_cache = self.data_manager.get_groups(tag_filter=filter_tag)
         
-        for group in groups:
+        for group in self.groups_cache:
             self._create_group_widget(group)
             
         self._update_group_styles()
 
     def _update_group_styles(self):
-        groups = self.data_manager.get_groups()
+        groups = getattr(self, 'groups_cache', None)
+        if groups is None:
+             groups = self.data_manager.get_groups()
+             
         for group in groups:
             name = group['name']
             if name not in self.group_buttons:
@@ -393,19 +460,74 @@ class MainWindow:
                 btn.configure(bootstyle="link") # Not selected
 
     def _clear_prompt_widgets(self):
-        self.pos_tab.clear()
-        self.neg_tab.clear()
+        # Only clear the active search tabs
+        self.pos_tab_search.clear()
+        self.neg_tab_search.clear()
+        # Do NOT clear prompt_widgets cache completely, as it might contain widgets from the "All" tab
+        # But if we are switching views, we might need to be careful.
+        # Actually, prompt_widgets maps ID -> Widget.
+        # If we destroy widgets in search tab, we should remove them from map.
+        # But "All" tab widgets should stay.
+        
+        # Clean up destroyed widgets from cache
+        keys_to_remove = []
+        for pid, widget in self.prompt_widgets.items():
+            if not widget.winfo_exists():
+                keys_to_remove.append(pid)
+        for k in keys_to_remove:
+            del self.prompt_widgets[k]
 
     def _on_search_changed(self, *args):
-        # Reset pagination and reload
-        self._clear_prompt_widgets()
+        if hasattr(self, '_search_timer') and self._search_timer:
+            self.root.after_cancel(self._search_timer)
+            
+        self._search_timer = self.root.after(300, self._perform_search)
+        
+    def _perform_search(self):
+        self._search_timer = None
+        
+        search_query = self.search_var.get().strip()
+        
+        if not search_query:
+            # Switch to ALL view
+            self.pos_tab_search.pack_forget()
+            self.neg_tab_search.pack_forget()
+            
+            self.pos_tab_all.pack(fill=BOTH, expand=YES)
+            self.neg_tab_all.pack(fill=BOTH, expand=YES)
+            
+            self.pos_tab = self.pos_tab_all
+            self.neg_tab = self.neg_tab_all
+            
+            # Ensure "All" view is populated if it was empty (e.g. first load)
+            # But usually it is populated.
+            # If user added prompts while in search mode, "All" view might be stale.
+            # For now, let's assume "All" view is static or we append to it.
+            # If we want to be perfect, we might need to refresh "All" view if data changed.
+            # But the user asked for "Memory Arrangement", implying no reload.
+            return
+
+        # Switch to SEARCH view
+        self.pos_tab_all.pack_forget()
+        self.neg_tab_all.pack_forget()
+        
+        self.pos_tab_search.pack(fill=BOTH, expand=YES)
+        self.neg_tab_search.pack(fill=BOTH, expand=YES)
+        
+        self.pos_tab = self.pos_tab_search
+        self.neg_tab = self.neg_tab_search
+        
+        # Reset pagination for SEARCH
+        self.pos_tab_search.clear()
+        self.neg_tab_search.clear()
+        
         self.pos_offset = 0
         self.neg_offset = 0
         self.pos_loaded_all = False
         self.neg_loaded_all = False
         
-        self._load_more_pos()
-        self._load_more_neg()
+        self._load_more_pos(target=self.pos_tab_search)
+        self._load_more_neg(target=self.neg_tab_search)
 
     def _render_prompts(self):
         # Deprecated, replaced by _load_more_*
@@ -469,6 +591,10 @@ class MainWindow:
             padding=5
         )
         
+        # Bind right click for context menu
+        cb.bind("<Button-3>", lambda e, p=prompt: self._show_context_menu(e, p))
+        
+        self.prompt_widgets[prompt['id']] = cb
         target_tab.add(cb)
         
         # Context menu for deletion and editing
@@ -666,7 +792,32 @@ class MainWindow:
             new_type = type_var.get()
             if new_en:
                 self.data_manager.update_prompt(prompt['id'], new_en, new_cn, new_type)
-                self._load_data()
+                
+                # Update cache
+                if prompt['id'] in self.loaded_prompts_cache:
+                    self.loaded_prompts_cache[prompt['id']].update({
+                        'en': new_en, 'cn': new_cn, 'type': new_type
+                    })
+                
+                # Update widget if visible
+                if prompt['id'] in self.prompt_widgets:
+                    widget = self.prompt_widgets[prompt['id']]
+                    widget.configure(text=f"{new_cn}\n{new_en}")
+                    
+                    # If type changed, we might need to move it to another tab...
+                    # That's complicated. For now, if type changed, we reload.
+                    if new_type != prompt.get('type', 'positive'):
+                        self._load_data()
+                    else:
+                        # Just reflow the current tab
+                        if new_type == 'positive':
+                            self.pos_tab.reflow()
+                        else:
+                            self.neg_tab.reflow()
+                else:
+                    # Not visible, maybe just reload or do nothing
+                    self._load_data()
+
                 edit_window.destroy()
             else:
                 messagebox.showwarning("错误", "英文提示词不能为空")
@@ -694,18 +845,48 @@ class MainWindow:
 
     def delete_prompt(self, prompt):
         if messagebox.askyesno("确认删除", f"确定要删除提示词 '{prompt['cn']}' 吗?"):
-            # Save scroll positions
-            pos_scroll = self.pos_tab.canvas.yview()[0]
-            neg_scroll = self.neg_tab.canvas.yview()[0]
-            
             self.data_manager.delete_prompt(prompt['id'])
-            # Reload UI is simplest way to refresh everything including groups that might have had this prompt
-            self._load_data()
             
-            # Restore scroll positions
-            self.root.update_idletasks()
-            self.pos_tab.canvas.yview_moveto(pos_scroll)
-            self.neg_tab.canvas.yview_moveto(neg_scroll)
+            # Optimized removal without full reload
+            pid = prompt['id']
+            
+            # Remove from cache
+            if pid in self.loaded_prompts_cache:
+                del self.loaded_prompts_cache[pid]
+                
+            if pid in self.prompt_vars:
+                del self.prompt_vars[pid]
+                
+            # Remove widget
+            if pid in self.prompt_widgets:
+                widget = self.prompt_widgets[pid]
+                
+                # Find which tab it belongs to
+                target_tab = self.pos_tab if prompt.get('type', 'positive') == 'positive' else self.neg_tab
+                
+                # Remove from FlowFrame widgets list
+                # FlowFrame.widgets is list of (widget, padx, pady)
+                for i, (w, _, _) in enumerate(target_tab.widgets):
+                    if w == widget:
+                        # Destroy widget
+                        w.destroy()
+                        # Remove from list
+                        target_tab.widgets.pop(i)
+                        
+                        # Reflow from this index
+                        # We need to reset placed_index to i so it starts placing from there
+                        target_tab.placed_index = i
+                        # We need to find the cursor position of the previous item
+                        # This is hard because FlowFrame doesn't store per-item positions easily accessible for "previous"
+                        # But we can just reflow everything. It's still faster than reloading from DB.
+                        # Or better: FlowFrame.reflow() does exactly this (resets cursor and iterates all)
+                        target_tab.reflow()
+                        break
+                
+                del self.prompt_widgets[pid]
+            else:
+                # Fallback if widget not found (shouldn't happen if visible)
+                self._load_data()
 
     def delete_selected_prompts(self):
         selected_ids = [pid for pid, var in self.prompt_vars.items() if var.get() == 1]
@@ -962,49 +1143,97 @@ class MainWindow:
                 if not messagebox.askyesno("数量不匹配", f"英文有 {len(en_list)} 个，中文有 {len(cn_list)} 个。\n是否继续？(缺失的翻译将使用英文代替)"):
                     return
             
-            added_ids = []
+            # Disable button
+            confirm_btn.configure(state="disabled", text="正在处理...")
+            
+            # Prepare data
+            prompts_data = []
             for i, en in enumerate(en_list):
                 cn = cn_list[i] if i < len(cn_list) else en
-                prompt, _ = self.data_manager.add_prompt(en, cn, ptype)
-                added_ids.append(prompt['id'])
-                
-            # Add to target group if specified
-            if target_group:
-                self.data_manager.add_prompts_to_group(target_group['name'], added_ids)
-                
-            # Reload UI
-            self._load_data()
+                prompts_data.append({'en': en, 'cn': cn, 'type': ptype})
             
-            # Create group if requested (only if not adding to existing)
+            group_info = None
             if not target_group and save_group_var.get():
                 group_name = group_name_entry.get().strip()
                 if not group_name:
                     group_name = f"新建分组_{datetime.datetime.now().strftime('%Y%m%d_%H%M%S')}"
                 
-                if group_name:
-                    final_image_path = None
-                    if image_path_var.get():
-                        try:
-                            src = image_path_var.get()
-                            ext = os.path.splitext(src)[1]
-                            filename = f"group_{group_name}_{len(self.data_manager.get_groups())}{ext}"
-                            filename = "".join([c for c in filename if c.isalnum() or c in (' ', '.', '_')]).strip()
-                            dest = os.path.join(self.get_images_dir(), filename)
-                            shutil.copy2(src, dest)
-                            final_image_path = dest
-                        except Exception as e:
-                            print(f"Error copying image: {e}")
-                            
-                    self.data_manager.add_group(group_name, added_ids, final_image_path)
-                    self._load_data() # Reload again to show group
-                else:
-                    # Should not happen with auto-naming
-                    messagebox.showwarning("提示", "提示词已添加，但分组名称为空，未创建分组。")
-            
-            messagebox.showinfo("成功", f"成功添加 {len(added_ids)} 个提示词")
-            on_batch_close()
+                img_src = image_path_var.get()
+                group_info = {'name': group_name, 'image_src': img_src}
 
-        ttk.Button(main_frame, text="确认添加", command=process_batch, bootstyle="primary").pack(fill=X, pady=10)
+            def run_batch():
+                try:
+                    # Batch add prompts
+                    added_ids = self.data_manager.batch_add_prompts(prompts_data)
+                    
+                    # Add to target group if specified
+                    if target_group:
+                        self.data_manager.add_prompts_to_group(target_group['name'], added_ids)
+                        
+                    # Create new group if requested
+                    if group_info:
+                        final_image_path = None
+                        if group_info['image_src']:
+                            try:
+                                src = group_info['image_src']
+                                ext = os.path.splitext(src)[1]
+                                filename = f"group_{group_info['name']}_{int(time.time())}{ext}"
+                                filename = "".join([c for c in filename if c.isalnum() or c in (' ', '.', '_')]).strip()
+                                dest = os.path.join(self.get_images_dir(), filename)
+                                shutil.copy2(src, dest)
+                                final_image_path = dest
+                            except Exception as e:
+                                print(f"Error copying image: {e}")
+                                
+                        self.data_manager.add_group(group_info['name'], added_ids, final_image_path)
+                        
+                        # Handle potential duplicate name by checking result (if wrapper modifies to return status)
+                        # Or better: We should check existing names first. 
+                        # But since we are in a thread, let's just use a unique name generator in wrapper
+                        # or catch it here.
+                        # Wait, data_manager.add_group returns dict on success, None on failure.
+                        # We should check that.
+                        
+                        # Actually, let's implement the auto-rename login in UI thread or before call?
+                        # No, we can do it here. 
+                        # But checking DB for existing name requires DB access, which we have.
+                        
+                        # Let's try to add, if None, append suffix loop.
+                        # But self.data_manager.add_group catches the exception and returns None.
+                        # So we can just loop.
+                        
+                        current_name = group_info['name']
+                        res = self.data_manager.add_group(current_name, added_ids, final_image_path)
+                        attempt = 1
+                        while res is None and attempt < 20: # Limit attempts
+                             new_name = f"{current_name}_{attempt}"
+                             res = self.data_manager.add_group(new_name, added_ids, final_image_path)
+                             attempt += 1
+                        
+                        if res:
+                             group_info['name'] = res['name'] # Update with final name used
+                    
+                    self.root.after(0, lambda: on_batch_complete(len(added_ids)))
+                    
+                except Exception as e:
+                    self.root.after(0, lambda: messagebox.showerror("错误", f"批量添加失败: {str(e)}"))
+                    self.root.after(0, lambda: confirm_btn.configure(state="normal", text="确认添加"))
+
+            def on_batch_complete(count):
+                on_batch_close()
+                messagebox.showinfo("成功", f"成功添加 {count} 个提示词")
+                
+                if group_info:
+                    self.group_filter_var.set("全部")
+                    self._render_groups()
+                    
+                # Reload UI in background/after dialog
+                self.root.after(100, self._load_data)
+
+            threading.Thread(target=run_batch, daemon=True).start()
+
+        confirm_btn = ttk.Button(main_frame, text="确认添加", command=process_batch, bootstyle="primary")
+        confirm_btn.pack(fill=X, pady=10)
 
     def import_group_from_image(self):
         path = filedialog.askopenfilename(filetypes=[("Images", "*.png;*.jpg;*.jpeg;*.webp")])
@@ -1064,47 +1293,70 @@ class MainWindow:
             final_pos = pos_entry.get("1.0", tk.END).strip()
             final_neg = neg_entry.get("1.0", tk.END).strip()
             
-            # Process prompts
-            def process_text(text, ptype):
-                # Split by comma or newline
-                # Clean up
-                text = text.replace('\n', ',')
-                tags = [t.strip() for t in text.split(',') if t.strip()]
-                ids = []
-                for tag in tags:
-                    # Check if exists (by en)
-                    # We assume these are EN prompts
-                    # We don't have CN translation, so use EN as CN
-                    prompt, _ = self.data_manager.add_prompt(tag, tag, ptype)
-                    ids.append(prompt['id'])
-                return ids
+            # Disable button
+            confirm_btn.configure(state="disabled", text="正在处理...")
+            
+            def run_import():
+                try:
+                    # Process prompts
+                    def process_text(text, ptype):
+                        # Split by comma or newline
+                        # Clean up
+                        text = text.replace('\n', ',').replace('，', ',') # Handle Chinese comma
+                        tags = [t.strip() for t in text.split(',') if t.strip()]
+                        
+                        # Prepare batch data
+                        batch_data = []
+                        for tag in tags:
+                            batch_data.append({'en': tag, 'cn': tag, 'type': ptype})
+                            
+                        return self.data_manager.batch_add_prompts(batch_data)
 
-            pos_ids = process_text(final_pos, "positive")
-            neg_ids = process_text(final_neg, "negative")
-            all_ids = pos_ids + neg_ids
-            
-            if not all_ids:
-                messagebox.showwarning("错误", "没有有效的提示词")
-                return
+                    pos_ids = process_text(final_pos, "positive")
+                    neg_ids = process_text(final_neg, "negative")
+                    all_ids = pos_ids + neg_ids
+                    
+                    if not all_ids:
+                        self.root.after(0, lambda: messagebox.showwarning("提示", "未找到有效提示词"))
+                        self.root.after(0, lambda: confirm_btn.configure(state="normal", text="确认创建"))
+                        return
+                        
+                    # Copy image
+                    final_image_path = None
+                    try:
+                        ext = os.path.splitext(image_path)[1]
+                        filename = f"group_{group_name}_{int(time.time())}{ext}"
+                        filename = "".join([c for c in filename if c.isalnum() or c in (' ', '.', '_')]).strip()
+                        dest = os.path.join(self.get_images_dir(), filename)
+                        shutil.copy2(image_path, dest)
+                        final_image_path = dest
+                    except Exception as e:
+                        print(f"Error copying image: {e}")
+                        
+                    self.data_manager.add_group(group_name, all_ids, final_image_path)
+                    
+                    self.root.after(0, on_import_complete)
+                    
+                except Exception as e:
+                    self.root.after(0, lambda: messagebox.showerror("错误", f"导入失败: {str(e)}"))
+                    self.root.after(0, lambda: confirm_btn.configure(state="normal", text="确认创建"))
+
+            def on_import_complete():
+                window.destroy()
+                messagebox.showinfo("成功", "分组创建成功")
                 
-            # Copy image
-            final_image_path = None
-            try:
-                ext = os.path.splitext(image_path)[1]
-                filename = f"group_{group_name}_{len(self.data_manager.get_groups())}{ext}"
-                filename = "".join([c for c in filename if c.isalnum() or c in (' ', '.', '_')]).strip()
-                dest = os.path.join(self.get_images_dir(), filename)
-                shutil.copy2(image_path, dest)
-                final_image_path = dest
-            except Exception as e:
-                print(f"Error copying image: {e}")
-            
-            self.data_manager.add_group(group_name, all_ids, final_image_path)
-            self._load_data()
-            window.destroy()
-            messagebox.showinfo("成功", f"已创建分组 '{group_name}' 并添加 {len(all_ids)} 个提示词")
-            
-        ttk.Button(container, text="确认导入", command=confirm, bootstyle="primary").pack(fill=X, pady=10)
+                # Reset filter to ensure new group is visible
+                self.group_filter_var.set("全部")
+                
+                # Force reload groups specifically
+                self._render_groups()
+                # Then load data (prompts) in background
+                self.root.after(100, self._load_data)
+
+            threading.Thread(target=run_import, daemon=True).start()
+
+        confirm_btn = ttk.Button(container, text="确认创建", command=confirm, bootstyle="primary")
+        confirm_btn.pack(fill=X, pady=20)
 
     def delete_group(self, group):
         if messagebox.askyesno("确认删除", f"确定要删除分组 '{group['name']}' 吗?"):
@@ -1222,7 +1474,11 @@ class MainWindow:
                 return
             
             if self.data_manager.update_group_name(group['name'], new_name):
-                self._load_data()
+                # Only refresh groups list, no need to reload all prompts
+                self._render_groups()
+                # Update editing group ref if needed
+                if self.editing_group and self.editing_group['name'] == group['name']:
+                    self.editing_group['name'] = new_name
             else:
                 messagebox.showerror("错误", "重命名失败，可能是名称已存在或为空。")
 

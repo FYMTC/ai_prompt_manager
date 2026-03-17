@@ -192,6 +192,62 @@ class DataManager:
             conn.close()
             return {'id': pid, 'en': en_text, 'cn': cn_text, 'type': prompt_type}, True
 
+    def batch_add_prompts(self, prompts_list):
+        """
+        Batch add prompts.
+        prompts_list: list of dicts {'en': str, 'cn': str, 'type': str}
+        Returns: list of prompt_ids
+        """
+        conn = self._get_conn()
+        cursor = conn.cursor()
+        
+        added_ids = []
+        
+        try:
+            for p in prompts_list:
+                en_text = p['en'].strip()
+                cn_text = p['cn'].strip()
+                prompt_type = p.get('type', 'positive')
+                
+                # Check existing
+                cursor.execute('SELECT id, cn, type FROM prompts WHERE en = ?', (en_text,))
+                existing = cursor.fetchone()
+                
+                if existing:
+                    pid, old_cn, old_type = existing
+                    updated = False
+                    new_cn = old_cn
+                    new_type = old_type
+                    
+                    if cn_text and cn_text != old_cn:
+                        if cn_text != en_text:
+                            new_cn = cn_text
+                            updated = True
+                    
+                    if prompt_type != old_type:
+                        new_type = prompt_type
+                        updated = True
+                    
+                    if updated:
+                        cursor.execute('UPDATE prompts SET cn = ?, type = ? WHERE id = ?', (new_cn, new_type, pid))
+                    
+                    added_ids.append(pid)
+                else:
+                    cursor.execute(
+                        'INSERT INTO prompts (en, cn, type) VALUES (?, ?, ?)',
+                        (en_text, cn_text, prompt_type)
+                    )
+                    added_ids.append(cursor.lastrowid)
+            
+            conn.commit()
+        except Exception as e:
+            conn.rollback()
+            raise e
+        finally:
+            conn.close()
+            
+        return added_ids
+
     def get_prompts(self, limit=None, offset=0, search_query=None, prompt_type=None):
         conn = self._get_conn()
         cursor = conn.cursor()
@@ -291,11 +347,21 @@ class DataManager:
             )
             gid = cursor.lastrowid
             
-            for pid in prompt_ids:
-                cursor.execute('INSERT INTO group_prompts (group_id, prompt_id) VALUES (?, ?)', (gid, pid))
+            # Use executemany for better performance
+            if prompt_ids:
+                # Deduplicate prompt_ids to avoid UNIQUE constraint failure
+                unique_pids = list(set(prompt_ids))
+                cursor.executemany(
+                    'INSERT OR IGNORE INTO group_prompts (group_id, prompt_id) VALUES (?, ?)',
+                    [(gid, pid) for pid in unique_pids]
+                )
                 
-            for tag in tags:
-                cursor.execute('INSERT INTO group_tags (group_id, tag) VALUES (?, ?)', (gid, tag))
+            if tags:
+                unique_tags = list(set(tags))
+                cursor.executemany(
+                    'INSERT OR IGNORE INTO group_tags (group_id, tag) VALUES (?, ?)',
+                    [(gid, tag) for tag in unique_tags]
+                )
                 
             conn.commit()
             return {
@@ -305,9 +371,12 @@ class DataManager:
                 'image_path': image_path,
                 'tags': tags
             }
-        except sqlite3.IntegrityError:
-            # Name exists
+        except sqlite3.IntegrityError as e:
+            print(f"Add group failed (IntegrityError): {e}")
             return None
+        except Exception as e:
+            print(f"Add group failed: {e}")
+            raise e
         finally:
             conn.close()
 

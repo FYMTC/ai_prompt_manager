@@ -53,16 +53,27 @@ def parse_image_prompts(image_path):
         # Strategy 1: A1111 'parameters'
         if 'parameters' in info:
             params = info['parameters']
-            parts = params.split("Negative prompt:")
-            if len(parts) > 1:
+            
+            # Handle "Negative prompt:" label
+            if "Negative prompt:" in params:
+                parts = params.split("Negative prompt:")
                 pos_prompt = parts[0].strip()
                 rest = parts[1]
-                neg_parts = rest.split("Steps:")
-                neg_prompt = neg_parts[0].strip()
+                
+                # The negative prompt usually ends before "Steps:"
+                if "Steps:" in rest:
+                    neg_parts = rest.split("Steps:")
+                    neg_prompt = neg_parts[0].strip()
+                else:
+                    neg_prompt = rest.strip()
             else:
-                pos_parts = params.split("Steps:")
-                pos_prompt = pos_parts[0].strip()
-        
+                # No negative prompt label, check for Steps to cut off
+                if "Steps:" in params:
+                    pos_parts = params.split("Steps:")
+                    pos_prompt = pos_parts[0].strip()
+                else:
+                    pos_prompt = params.strip()
+                    
         # Strategy 2: ComfyUI 'prompt'
         elif 'prompt' in info:
             try:
@@ -79,14 +90,35 @@ def parse_image_prompts(image_path):
                         if text:
                             texts.append(text)
                 
-                if len(texts) == 2:
-                    pos_prompt = "\n---\n".join(texts)
-                else:
+                # Heuristic: usually positive is longer or first? 
+                # Or maybe we can't distinguish easily without more context.
+                # For now, join them.
+                if len(texts) > 0:
                     pos_prompt = "\n".join(texts)
                     
             except Exception as e:
                 print(f"ComfyUI parse error: {e}")
         
+        # Post-processing for user specific format
+        # User reported: 
+        # Positive: ...
+        # ---
+        # Base:bad quality...
+        
+        # If pos_prompt contains "---", split it
+        if "---" in pos_prompt:
+            parts = pos_prompt.split("---")
+            pos_prompt = parts[0].strip()
+            potential_neg = parts[1].strip()
+            
+            # If we didn't find a negative prompt earlier, use this
+            if not neg_prompt:
+                neg_prompt = potential_neg
+        
+        # Clean up "Base:" prefix in negative prompt if present
+        if neg_prompt.startswith("Base:"):
+            neg_prompt = neg_prompt[5:].strip()
+            
         return pos_prompt, neg_prompt
         
     except Exception as e:
